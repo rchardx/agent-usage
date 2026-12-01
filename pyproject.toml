@@ -27,7 +27,7 @@ dev = [
     "pytest>=8,<10",
     "pytest-socket>=0.7,<1",
     "rfc3339-validator>=0.1.4,<1",
-    "ruff>=0.12,<1",
+    "ruff>=0.17.6,<1",
     "types-jsonschema>=4,<5",
     "twine>=7,<8",
 ]
