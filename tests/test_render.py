@@ -69,14 +69,20 @@ def test_report_uses_terminal_width_and_keeps_cost_and_units_visible(width):
     assert "≥" not in text.split("API estimate · USD")[0]
 
 
-def daily_report(*, end=datetime(2026, 10, 4, 12, tzinfo=UTC), start=None):
+def daily_report(*, end=datetime(2026, 10, 4, 12, tzinfo=UTC), start=None, priced=True):
     events = [
         event(event_id="a", timestamp="2026-10-01T00:00:00+00:00"),
         event(event_id="b", timestamp="2026-10-01T05:00:00+00:00", provider="claude"),
         event(event_id="c", timestamp="2026-10-03T00:00:00+00:00"),
     ]
     return summarize(
-        events, start, end, "day", UTC, {"files": 1, "providers": {}, "issues": {}}, catalog()
+        events,
+        start,
+        end,
+        "day",
+        UTC,
+        {"files": 1, "providers": {}, "issues": {}},
+        catalog() if priced else None,
     )
 
 
@@ -95,6 +101,33 @@ def test_daily_view_has_one_row_per_day_and_fits_width(width):
     assert rows[1].split()[1:3] == ["Fri", "0.00"]  # empty days stay visible
     assert "Token breakdown" not in text
     assert max(map(len, text.splitlines())) == width
+
+
+@pytest.mark.parametrize("priced", [False, True])
+@pytest.mark.parametrize(
+    ("first", "last", "metrics"),
+    [
+        (60, 60, ""),
+        (61, 73, "Input"),
+        (74, 86, "Input Output"),
+        (87, 99, "Input Cache read Output"),
+        (100, 112, "Input Cache read Cache write Output"),
+        (113, 126, "Input Cache read Cache write Cache hit Output"),
+        (127, 160, "Input Cache read Cache write Cache hit Output"),
+    ],
+)
+def test_daily_layout_boundaries(first, last, metrics, priced):
+    report = daily_report(priced=priced)
+    for base_width in sorted({first, last}):
+        # The USD column reserves 13 characters before optional metrics and bars.
+        width = base_width + 13 if priced else base_width
+        text = render(report, width)
+        assert ("DAILY AVERAGE" in text) == (width >= 100)
+        header = next(line for line in text.splitlines() if line.strip().startswith("Day "))
+        assert header.split() == ["Day", *metrics.split(), "Total"] + (["USD"] if priced else [])
+        assert ("█" in text) == (base_width >= 127)
+        assert ("Bars scale" in text) == (base_width >= 127)
+        assert ("Cache hit =" in text) == ("Cache hit" in metrics)
 
 
 def test_daily_view_merges_costs_and_marks_partial_days():
@@ -302,8 +335,11 @@ def test_non_subscription_account_panel_avoids_login_error_noise(
     assert max(map(len, text.splitlines())) <= width
 
 
-@pytest.mark.parametrize("width", [80, 160, 220])
-def test_three_account_panels_render_within_width(width):
+@pytest.mark.parametrize(
+    ("width", "panels_per_row"),
+    [(80, [1, 1, 1]), (139, [1, 1, 1]), (140, [2, 1]), (209, [2, 1]), (210, [3]), (220, [3])],
+)
+def test_three_account_panels_render_within_width(width, panels_per_row):
     accounts = [
         AccountReport(name, "test", status="unavailable", error="Not logged in.").to_dict()
         for name in ("codex", "claude", "antigravity")
@@ -311,8 +347,11 @@ def test_three_account_panels_render_within_width(width):
     stream = io.StringIO()
     render_quotas({"accounts": accounts}, Console(file=stream, width=width, color_system=None), UTC)
     text = stream.getvalue()
-    for title in ("CODEX", "CLAUDE", "ANTIGRAVITY"):
+    titles = ("CODEX", "CLAUDE", "ANTIGRAVITY")
+    for title in titles:
         assert title in text
+    counts = [sum(title in line for title in titles) for line in text.splitlines()]
+    assert [count for count in counts if count] == panels_per_row
     assert max(map(len, text.splitlines())) <= width
     if width >= 140:
         assert not text.endswith("\n\n")
