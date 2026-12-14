@@ -1042,6 +1042,30 @@ def test_overflowing_64bit_token_count_reports_invalid_record_without_aborting_s
     assert {e["provider"]: e["output_tokens"] for e in events} == {"claude": 15, "antigravity": 8}
 
 
+def test_warm_sync_reuses_only_discovered_checkpoints_across_sqlite_batches(paths):
+    projects = paths.claude / "projects"
+    obsolete = projects / "obsolete.jsonl"
+    write_rows(obsolete, [claude_usage("obsolete")])
+    for i in range(5):
+        write_rows(projects / f"{i}.jsonl", [claude_usage(f"msg-{i}")])
+
+    with Index(paths.cache) as index:
+        assert index.sync(paths, ["claude"])["files_updated"] == 6
+        obsolete.unlink()
+        # Fetching this row would fail during SQLite text decoding, before JSON validation.
+        with index.db:
+            cursor = index.db.execute(
+                "UPDATE files SET state = CAST(X'FF' AS TEXT) WHERE path = ?", (str(obsolete),)
+            )
+            assert cursor.rowcount == 1
+        index.db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 2)
+        coverage = index.sync(paths, ["claude"])
+
+    assert coverage["files"] == 5
+    assert coverage["files_updated"] == coverage["bytes_read"] == 0
+    assert coverage["issues"] == {}
+
+
 def test_interrupted_sync_preserves_earlier_completed_file_checkpoints(paths, monkeypatch):
     first_file = paths.claude / "projects/01-first.jsonl"
     second_file = paths.claude / "projects/02-second.jsonl"
