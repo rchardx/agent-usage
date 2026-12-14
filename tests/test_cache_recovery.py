@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import claude_usage, write_rows
+from conftest import claude_usage, codex_meta, codex_usage, write_rows
 from test_cli import options
 from typer.testing import CliRunner
 
@@ -44,7 +44,128 @@ def query(paths):
     return runner.invoke(app, [*options(paths), "--no-cost", "tokens", "--all", "--json"])
 
 
-@pytest.mark.parametrize("damage", ["not-a-database", "schema", "checkpoint"])
+def test_matching_layout_ignores_legacy_version_and_reuses_checkpoints(paths):
+    seed(paths)
+    database = paths.cache / "index.sqlite3"
+    with sqlite3.connect(database) as db:
+        db.execute("PRAGMA user_version=999")
+    db.close()
+    before = database.read_bytes()
+    result = query(paths)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["tokens"]["coverage"]["bytes_read"] == 0
+    assert database.read_bytes() == before
+
+
+@pytest.mark.parametrize("table", ["notes", "events"])
+def test_automatic_rebuild_leaves_unrelated_database_alone(paths, table):
+    paths.cache.mkdir()
+    database = paths.cache / "index.sqlite3"
+    with sqlite3.connect(database) as db:
+        db.execute(f"CREATE TABLE {table} (body TEXT)")
+    db.close()
+    before = database.read_bytes()
+    result = query(paths)
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "--cache-dir" in result.stderr
+    assert database.read_bytes() == before
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+def test_automatic_rebuild_preserves_recovery_files(paths, suffix):
+    seed(paths)
+    database = paths.cache / "index.sqlite3"
+    with sqlite3.connect(database) as db:
+        db.execute("ALTER TABLE files ADD COLUMN obsolete INTEGER")
+    db.close()
+    before = database.read_bytes()
+    sidecar = Path(f"{database}{suffix}")
+    sidecar.write_bytes(b"synthetic recovery state")
+    result = query(paths)
+    assert result.exit_code == 1
+    assert "recovery files" in result.stderr
+    assert database.read_bytes() == before
+    assert sidecar.read_bytes() == b"synthetic recovery state"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "ALTER TABLE files ADD COLUMN obsolete INTEGER",
+        "ALTER TABLE events DROP COLUMN request_input_tokens",
+        "DROP TABLE events",
+        "DROP TABLE files",
+        "DROP INDEX event_provider_time",
+    ],
+)
+def test_changed_layout_rebuilds_once_from_logs(paths, change):
+    source = seed(paths)
+    database = paths.cache / "index.sqlite3"
+    snapshot = paths.cache / "models-dev-pricing.json"
+    snapshot.write_bytes(b"untouched")
+    before = source.read_bytes()
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE events SET output_tokens=999")
+        db.execute(change)
+    db.close()
+    result = query(paths)
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)["tokens"]
+    assert report["coverage"]["bytes_read"] == len(before)
+    assert report["totals"]["metrics"]["output_tokens"]["tokens"] == 10
+    assert source.read_bytes() == before
+    assert snapshot.read_bytes() == b"untouched"
+    again = query(paths)
+    assert json.loads(again.stdout)["tokens"]["coverage"]["bytes_read"] == 0
+
+
+def test_automatic_rebuild_respects_provider_selection(paths, monkeypatch):
+    seed(paths)
+    write_rows(paths.codex / "sessions/log.jsonl", [codex_meta(), codex_usage(100, 10)])
+    with sqlite3.connect(paths.cache / "index.sqlite3") as db:
+        db.execute("ALTER TABLE files RENAME COLUMN offset TO old_offset")
+    db.close()
+    discovered = []
+    files = type(paths).files
+
+    def record_files(self, provider):
+        discovered.append(provider)
+        return files(self, provider)
+
+    monkeypatch.setattr(type(paths), "files", record_files)
+    result = runner.invoke(app, [*options(paths), "--provider", "claude", "doctor", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["doctor"]["coverage"]["files_updated"] == 1
+    assert discovered == ["claude"]
+    report = json.loads(query(paths).stdout)["tokens"]
+    assert report["coverage"]["files_updated"] == 1
+    assert report["totals"]["events"] == 2
+
+
+def test_failed_automatic_rebuild_keeps_old_database_and_retries(paths, monkeypatch):
+    seed(paths)
+    database = paths.cache / "index.sqlite3"
+    with sqlite3.connect(database) as db:
+        db.execute("ALTER TABLE files ADD COLUMN obsolete INTEGER")
+    db.close()
+    original = database.read_bytes()
+
+    def fail(*args):
+        raise PermissionError("unreadable source")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Index, "_sync_file", fail)
+        result = query(paths)
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "unreadable logs" in result.stderr
+    assert database.read_bytes() == original
+    assert not list(paths.cache.glob(".index-rebuild-*"))
+    assert query(paths).exit_code == 0
+
+
+@pytest.mark.parametrize("damage", ["not-a-database", "checkpoint"])
 def test_damaged_index_is_reported_then_explicitly_rebuilt(paths, damage):
     source = seed(paths)
     database = paths.cache / "index.sqlite3"
@@ -52,10 +173,7 @@ def test_damaged_index_is_reported_then_explicitly_rebuilt(paths, damage):
         database.write_bytes(b"synthetic damaged cache")
     else:
         with sqlite3.connect(database) as db:
-            if damage == "schema":
-                db.execute("PRAGMA user_version=999")
-            else:
-                db.execute("UPDATE files SET state='not-json'")
+            db.execute("UPDATE files SET state='not-json'")
         db.close()
     damaged = database.read_bytes()
     result = query(paths)

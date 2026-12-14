@@ -97,8 +97,8 @@ Within schema version 1:
 
 Removing/renaming an existing field, changing its type or meaning, making an
 optional field required, or changing a closed enum requires a new schema version
-and documented migration. The schema version is independent of the package
-version and the internal SQLite index version. Existing schema files must remain
+and documented migration. The JSON schema version is independent of the package
+version and the SQLite cache layout. Existing schema files must remain
 available when a later JSON version is introduced.
 
 Successful reports use stdout; operational diagnostics use stderr. Invalid
