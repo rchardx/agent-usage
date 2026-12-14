@@ -88,48 +88,46 @@ def test_anthropic_mixed_cache_write_ttls_use_distinct_prices():
     assert catalog(provider="anthropic").estimate(row)["reason"] == "unknown_cache_write_ttl"
 
 
-def test_tiers_use_request_size_and_explicit_threshold_not_legacy_200k_alias():
+def test_explicit_tiers_use_highest_strictly_exceeded_request_threshold_and_last_tie():
+    def tier(size, input_rate, output_rate):
+        return {
+            "input": input_rate,
+            "output": output_rate,
+            "cache_read": 0.4,
+            "tier": {"type": "context", "size": size},
+        }
+
     pricing = catalog(
         {
             "input": 2,
             "output": 10,
             "cache_read": 0.2,
             "tiers": [
-                {
-                    "input": 4,
-                    "output": 15,
-                    "cache_read": 0.4,
-                    "tier": {"type": "context", "size": 272000},
-                }
+                tier(272000, 3, 12),
+                tier(400000, 6, 20),
+                tier(272000, 4, 15),
             ],
             "context_over_200k": {"input": 999, "output": 999},
         }
     )
-    rows = [
-        event(
-            input_tokens=250000,
-            request_input_tokens=250000,
+
+    def request(size):
+        return event(
+            input_tokens=size,
+            request_input_tokens=size,
             cache_read_tokens=0,
             cache_write_tokens=0,
             output_tokens=1000,
         )
-        for _ in range(4)
-    ]
-    assert report_cost(rows, pricing)["amount"] == "2.040000"  # Four 250k requests
-    large = event(
-        input_tokens=300000,
-        request_input_tokens=300000,
-        cache_read_tokens=0,
-        cache_write_tokens=0,
-        output_tokens=1000,
-    )
-    assert pricing.estimate(large)["amount"] == Decimal("1.215")
-    boundary = large | {"input_tokens": 272000, "request_input_tokens": 272000}
-    assert pricing.estimate(boundary)["amount"] == Decimal("0.554")
-    assert (
-        pricing.estimate(large | {"request_input_tokens": None})["reason"]
-        == "unknown_request_size_for_tier"
-    )
+
+    rows = [request(250000) for _ in range(4)]
+    assert report_cost(rows, pricing)["amount"] == "2.040000"  # Ignore the legacy 200k alias.
+    assert pricing.estimate(request(272000))["amount"] == Decimal("0.554")
+    assert pricing.estimate(request(300000))["amount"] == Decimal("1.215")
+    assert pricing.estimate(request(400000))["amount"] == Decimal("1.615")
+    assert pricing.estimate(request(500000))["amount"] == Decimal("3.020")
+    unknown = request(300000) | {"request_input_tokens": None}
+    assert pricing.estimate(unknown)["reason"] == "unknown_request_size_for_tier"
 
 
 def gateway_catalog():
