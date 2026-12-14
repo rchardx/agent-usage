@@ -16,7 +16,12 @@ from .models import utc_now
 SOURCE = "https://models.dev/api.json?type=all"
 CACHE_SECONDS = 86400
 MAX_RESPONSE_BYTES = 20 * 1024 * 1024
-PROVIDERS = {"codex": "openai", "claude": "anthropic"}
+# The first channel is also the default when the catalog has no matching ID.
+DEFAULT_CHANNELS = {
+    "codex": ("openai",),
+    "claude": ("anthropic", "google-vertex-anthropic", "amazon-bedrock"),
+}
+GOOGLE_CHANNELS = ("google", "google-vertex")
 # Explicit harness upstream identifiers that map to a different models.dev key.
 UPSTREAM_ALIASES = {
     "amazonBedrock": "amazon-bedrock",
@@ -72,93 +77,70 @@ def _has_catalog_cost(catalog_provider: str | None, model_id: str, models: dict)
     return isinstance(cost, dict) and bool(cost)
 
 
-def _catalog_key(prefix: str, models: dict) -> str | None:
+def _split_upstream(model: str, models: dict) -> tuple[str | None, str]:
+    """Bare IDs have an empty tail. Unknown gateways keep the ID after the slash."""
+    prefix, _, rest = model.partition("/")
+    if not rest:
+        return None, ""
     if prefix in models:
-        return prefix
-    mapped = UPSTREAM_ALIASES.get(prefix)
-    if mapped and mapped in models:
-        return mapped
-    return None
+        channel = prefix
+    elif prefix in KNOWN_UPSTREAMS:
+        channel = UPSTREAM_ALIASES.get(prefix, prefix)
+    else:
+        channel = None
+    return channel, _strip_models_prefix(rest)
 
 
-def _first_party_match(model_id: str, models: dict) -> tuple[str, str] | None:
-    for candidate in FIRST_PARTY:
-        if model_id in models.get(candidate, {}):
-            return candidate, model_id
+def _first_match(model_id: str, models: dict, channels: tuple[str, ...]) -> str | None:
+    for channel in channels:
+        if model_id in models.get(channel, {}):
+            return channel
     return None
 
 
 def _resolve_exact(provider: str, model: str, models: dict) -> tuple[str | None, str]:
     clean = _strip_models_prefix(model)
-    prefix, separator, rest = clean.partition("/")
-    if separator and rest:
-        catalog = _catalog_key(prefix, models)
-        if catalog is not None:
-            return catalog, _strip_models_prefix(rest)
-        if prefix in KNOWN_UPSTREAMS:
-            return UPSTREAM_ALIASES.get(prefix, prefix), _strip_models_prefix(rest)
-        # Unknown gateway prefix (for example "radius/gemini-2.5-pro" or
-        # "my-proxy/google/gemini-2.5-pro"): resolve an explicit catalog
-        # sub-prefix or an exact first-party model id; gateway aliases stay unpriced.
-        rest_clean = _strip_models_prefix(rest)
-        sub_prefix, sub_sep, sub_rest = rest_clean.partition("/")
-        if sub_sep and sub_rest:
-            sub_catalog = _catalog_key(sub_prefix, models)
-            if sub_catalog is not None:
-                return sub_catalog, _strip_models_prefix(sub_rest)
-            if sub_prefix in KNOWN_UPSTREAMS:
-                return UPSTREAM_ALIASES.get(sub_prefix, sub_prefix), _strip_models_prefix(sub_rest)
-        found = _first_party_match(rest_clean, models)
-        if found is not None:
-            return found
-        return (PROVIDERS[provider], clean) if provider in PROVIDERS else (None, clean)
+    channel, rest = _split_upstream(clean, models)
+    if channel is not None:
+        return channel, rest
 
-    default_catalog = PROVIDERS.get(provider)
-    if default_catalog:
-        if clean in models.get(default_catalog, {}):
-            return default_catalog, clean
-        if provider == "claude":
-            for cloud in ("google-vertex-anthropic", "amazon-bedrock"):
-                if clean in models.get(cloud, {}):
-                    return cloud, clean
-        if clean.startswith("gemini-"):
-            for google_channel in ("google", "google-vertex"):
-                if clean in models.get(google_channel, {}):
-                    return google_channel, clean
-        return default_catalog, clean
-    if provider == "antigravity":
-        if clean.startswith("gemini-"):
-            for google_channel in ("google", "google-vertex"):
-                if clean in models.get(google_channel, {}):
-                    return google_channel, clean
-            return "google", clean
+    channels = DEFAULT_CHANNELS.get(provider, ())
+    if rest:
+        # An unknown gateway may wrap one explicit upstream or an exact first-party ID.
+        nested, model_id = _split_upstream(rest, models)
+        if nested is not None:
+            return nested, model_id
+        match = _first_match(rest, models, FIRST_PARTY)
+        if match is not None:
+            return match, rest
+        return (channels[0] if channels else None), clean
+
+    if clean.startswith("gemini-") and (channels or provider == "antigravity"):
+        channels += GOOGLE_CHANNELS
+    elif provider == "antigravity":
         if clean.startswith("claude-"):
-            for anthropic_channel in ("anthropic", "google-vertex-anthropic"):
-                if clean in models.get(anthropic_channel, {}):
-                    return anthropic_channel, clean
-            return "anthropic", clean
-        if clean.startswith(("gpt-", "o1", "o3", "o4")):
+            channels = ("anthropic", "google-vertex-anthropic")
+        elif clean.startswith(("gpt-", "o1", "o3", "o4")):
             return "openai", clean
-    return None, clean
+    if not channels:
+        return None, clean
+    return _first_match(clean, models, channels) or channels[0], clean
 
 
 def resolve_catalog(provider: str, model: str, models: dict) -> tuple[str | None, str]:
-    """Catalog provider and model id; Antigravity effort suffixes fall back to priced base."""
-    exact_provider, exact_id = _resolve_exact(provider, model, models)
-    if _has_catalog_cost(exact_provider, exact_id, models):
-        return exact_provider, exact_id
-    if provider == "antigravity":
-        if exact_provider is not None and exact_id in models.get(exact_provider, {}):
-            base_id = strip_effort_suffix(exact_id)
-            if base_id is not None and _has_catalog_cost(exact_provider, base_id, models):
-                return exact_provider, base_id
-            return exact_provider, exact_id
-        stripped = strip_effort_suffix(model)
-        if stripped is not None:
-            base_provider, base_id = _resolve_exact(provider, stripped, models)
-            if _has_catalog_cost(base_provider, base_id, models):
-                return base_provider, base_id
-    return exact_provider, exact_id
+    """Prefer an exact ID. Only Antigravity can fall back to a priced base model."""
+    exact = _resolve_exact(provider, model, models)
+    if provider != "antigravity" or _has_catalog_cost(*exact, models):
+        return exact
+
+    # Even an unpriced entry pins the channel for the base model.
+    channel, model_id = exact
+    pinned = channel is not None and model_id in models.get(channel, {})
+    stripped = strip_effort_suffix(model_id if pinned else model)
+    if stripped is None:
+        return exact
+    base = (channel, stripped) if pinned else _resolve_exact(provider, stripped, models)
+    return base if _has_catalog_cost(*base, models) else exact
 
 
 def _has_cache_write_rate(base_cost: dict) -> bool:
