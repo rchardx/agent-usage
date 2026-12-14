@@ -9,7 +9,7 @@ import pytest
 
 from agent_usage.cache import write_json
 from agent_usage.models import UsageEvent
-from agent_usage.pricing import SOURCE, Pricing, cost_summary, load_pricing
+from agent_usage.pricing import SOURCE, Pricing, load_pricing
 from agent_usage.reports import summarize
 
 
@@ -53,6 +53,11 @@ def catalog(cost=None, provider="openai"):
         "live",
         "2026-10-05T00:00:00+00:00",
     )
+
+
+def report_cost(rows, pricing):
+    report = summarize(rows, None, datetime(2026, 11, 1, tzinfo=UTC), "provider", UTC, {}, pricing)
+    return report["totals"]["estimated_cost"]
 
 
 def test_cache_and_reasoning_are_not_billed_twice():
@@ -110,9 +115,7 @@ def test_tiers_use_request_size_and_explicit_threshold_not_legacy_200k_alias():
         )
         for _ in range(4)
     ]
-    for row in rows:
-        row["_cost"] = pricing.estimate(row)
-    assert cost_summary(rows)["amount"] == "2.040000"  # 1M monthly input isn't a 1M request
+    assert report_cost(rows, pricing)["amount"] == "2.040000"  # Four 250k requests
     large = event(
         input_tokens=300000,
         request_input_tokens=300000,
@@ -183,10 +186,7 @@ def test_invalid_prices_are_never_charged(price):
 
 
 def test_partial_costs_report_coverage_and_are_not_labeled_as_complete():
-    pricing = catalog()
-    known, unknown = event(), event(model="missing")
-    rows = [{**row, "_cost": pricing.estimate(row)} for row in (known, unknown)]
-    result = cost_summary(rows)
+    result = report_cost([event(), event(model="missing")], catalog())
     assert result["amount"] is None
     assert result["known_amount"] == "1.970000"
     assert result["priced_events"] == 1
@@ -194,7 +194,6 @@ def test_partial_costs_report_coverage_and_are_not_labeled_as_complete():
 
 
 def test_unpriced_details_group_by_agent_original_model_and_reason():
-    pricing = catalog()
     rows = [
         event(provider="pi", model="radius/missing"),
         event(model="codex-auto-review"),
@@ -204,7 +203,7 @@ def test_unpriced_details_group_by_agent_original_model_and_reason():
         event(cache_write_tokens=1000001),
         event(),
     ]
-    result = cost_summary([{**row, "_cost": pricing.estimate(row)} for row in rows])
+    result = report_cost(rows, catalog())
     assert result["priced_events"] == 1
     assert result["known_amount"] == "1.970000"
     assert result["amount"] is None
@@ -260,8 +259,7 @@ def test_unpriced_details_respect_period_and_grouping():
 
 @pytest.mark.parametrize("rows", [[], [event()]])
 def test_fully_priced_summary_has_no_unpriced_details(rows):
-    pricing = catalog()
-    result = cost_summary([{**row, "_cost": pricing.estimate(row)} for row in rows])
+    result = report_cost(rows, catalog())
     assert result["unpriced_details"] == []
     assert result["unpriced_reasons"] == {}
 
