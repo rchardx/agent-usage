@@ -1,5 +1,6 @@
 import hashlib
 import json
+import stat
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -9,41 +10,32 @@ from pathlib import Path
 from typing import Any
 
 from .allowances import recognized_account
+from .auth import CREDENTIAL_FILES, LocalAuth
 from .cache import write_json as save_snapshot
 from .models import AccountReport, ProbeError, utc_now
 from .parsers import METRICS
 from .paths import Paths
 from .pricing import Pricing, money
-from .providers import (
-    antigravity_non_subscription_mode,
-    antigravity_override_mode,
-    claude_non_subscription_mode,
-    claude_override_mode,
-    codex_config_override,
-    codex_non_subscription_mode,
-    fetch_antigravity,
-    fetch_claude,
-    fetch_codex,
-    non_subscription_account,
-)
+from .providers import fetch_antigravity, fetch_claude, fetch_codex, local_non_subscription
 
 # pi/omp are multi-provider harnesses, not subscription accounts; they have no
 # account quota concept and contribute local token history only.
 ACCOUNT_PROVIDERS = ("codex", "claude", "antigravity")
-CREDENTIAL_FILES = {"codex": "auth.json", "claude": ".credentials.json"}
 
 
-def snapshot_path(paths: Paths, provider: str) -> Path:
-    home = getattr(paths, provider)
+def snapshot_path(paths: Paths, provider: str) -> Path | None:
+    """Only a file-backed identity can safely reuse a quota snapshot."""
     cred_name = CREDENTIAL_FILES.get(provider)
-    if cred_name is not None:
-        try:
-            stat = (home / cred_name).stat()
-            identity = f"{home}:{stat.st_mtime_ns}:{stat.st_size}"
-        except OSError:
-            identity = f"{home}:no-file-credentials"
-    else:
-        identity = f"{home}:no-file-credentials"
+    if cred_name is None:
+        return None
+    home = getattr(paths, provider)
+    try:
+        info = (home / cred_name).stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    identity = f"{home}:{info.st_mtime_ns}:{info.st_size}"
     key = hashlib.sha256(identity.encode()).hexdigest()[:20]
     return paths.cache / f"quota-{provider}-{key}.json"
 
@@ -62,40 +54,18 @@ def read_snapshot(path: Path) -> dict | None:
         return None
 
 
-def _non_subscription_override(paths: Paths, provider: str) -> tuple[str, str] | None:
-    if provider == "codex":
-        return codex_config_override(paths.codex)
-    if provider == "antigravity":
-        return antigravity_override_mode(paths.antigravity)
-    return claude_override_mode(paths.claude)
-
-
-def _local_non_subscription(paths: Paths, provider: str) -> AccountReport | None:
-    if provider == "codex":
-        found = codex_non_subscription_mode(paths.codex)
-    elif provider == "antigravity":
-        found = antigravity_non_subscription_mode(paths.antigravity)
-    else:
-        found = claude_non_subscription_mode(paths.claude)
-    return non_subscription_account(provider, found[1], found[0]) if found is not None else None
-
-
 def account_report(
     paths: Paths, provider: str, *, refresh: bool, offline: bool, timeout: float
 ) -> dict:
-    cache_path = snapshot_path(paths, provider)
-    home = getattr(paths, provider)
-    cred_name = CREDENTIAL_FILES.get(provider)
-    override = _non_subscription_override(paths, provider)
-    # Without a file identity we cannot safely bind a cache to an OS-keychain account;
-    # an active API-key/gateway override also supersedes any cached subscription snapshot.
-    cacheable = cred_name is not None and (home / cred_name).is_file() and override is None
-    cached = read_snapshot(cache_path) if cacheable else None
+    auth = LocalAuth(provider, getattr(paths, provider))
+    # API-key and gateway overrides supersede cached subscription snapshots.
+    cache_path = None if auth.override else snapshot_path(paths, provider)
+    cached = read_snapshot(cache_path) if cache_path is not None else None
     if cached and (offline or (not refresh and cached["age_seconds"] < 120)):
         cached["status"] = "stale" if cached["age_seconds"] >= 120 else "cached"
         return cached
     if offline:
-        local = _local_non_subscription(paths, provider)
+        local = local_non_subscription(auth)
         if local is not None:
             return {**local.to_dict(), "age_seconds": 0}
         return AccountReport(
@@ -107,8 +77,12 @@ def account_report(
             "claude": fetch_claude,
             "antigravity": fetch_antigravity,
         }[provider]
-        report = fetcher(home, timeout).to_dict()
-        if report["status"] == "ok" and cacheable and snapshot_path(paths, provider) == cache_path:
+        report = fetcher(auth, timeout).to_dict()
+        if (
+            report["status"] == "ok"
+            and cache_path is not None
+            and snapshot_path(paths, provider) == cache_path
+        ):
             try:
                 save_snapshot(cache_path, report)
             except OSError:

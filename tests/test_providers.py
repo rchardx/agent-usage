@@ -9,13 +9,11 @@ from importlib.metadata import version
 
 import pytest
 
+from agent_usage.auth import LocalAuth
 from agent_usage.models import ProbeError
 from agent_usage.providers import (
     CodexRPC,
     NoRedirect,
-    antigravity_auth_inspection,
-    claude_auth_inspection,
-    codex_auth_inspection,
     fetch_antigravity,
     fetch_claude,
     fetch_codex,
@@ -100,7 +98,7 @@ def test_claude_request_stays_on_expected_origin_and_normalizes(paths, monkeypat
             return io.BytesIO(b'{"five_hour":{"utilization":12,"resets_at":null}}')
 
     monkeypatch.setattr("urllib.request.build_opener", lambda handler: Opener())
-    report = fetch_claude(paths.claude)
+    report = fetch_claude(LocalAuth("claude", paths.claude))
     assert report.windows[0].used_percent == 12
     assert "secret-test-token" not in json.dumps(report.to_dict())
     assert NoRedirect().redirect_request(None, None, 302, None, None, "https://other.test") is None
@@ -121,7 +119,7 @@ def test_claude_429_does_not_print_body_or_credentials(paths, monkeypatch):
 
     monkeypatch.setattr("urllib.request.build_opener", lambda handler: Opener())
     with pytest.raises(ProbeError, match="HTTP 429") as error:
-        fetch_claude(paths.claude)
+        fetch_claude(LocalAuth("claude", paths.claude))
     assert "secret-test-token" not in str(error.value)
 
 
@@ -131,7 +129,7 @@ def test_expired_credentials_do_not_trigger_refresh_or_network(paths, monkeypatc
         "urllib.request.build_opener", lambda *args: pytest.fail("Network attempted")
     )
     with pytest.raises(ProbeError, match="expired"):
-        fetch_claude(paths.claude)
+        fetch_claude(LocalAuth("claude", paths.claude))
 
 
 def test_rpc_handles_notifications_and_refuses_server_refresh_requests():
@@ -188,7 +186,7 @@ def test_codex_rpc_non_subscription_modes_report_clean_unavailable(
             pass
 
     monkeypatch.setattr("agent_usage.providers.CodexRPC", FakeRPC)
-    report = fetch_codex(paths.codex)
+    report = fetch_codex(LocalAuth("codex", paths.codex))
     assert report.status == "unavailable"
     assert report.auth_mode == account_type
     assert report.error is None
@@ -231,7 +229,7 @@ def test_codex_rpc_custom_provider_without_openai_auth(
             pass
 
     monkeypatch.setattr("agent_usage.providers.CodexRPC", FakeRPC)
-    report = fetch_codex(paths.codex)
+    report = fetch_codex(LocalAuth("codex", paths.codex))
     assert report.status == "unavailable"
     assert report.auth_mode == expected_mode
     assert report.error is None
@@ -244,7 +242,7 @@ def test_codex_env_api_key_and_missing_cli_fallback(paths, monkeypatch):
         raise ProbeError("Cannot start codex; install it and check PATH.")
 
     monkeypatch.setattr("agent_usage.providers.CodexRPC", missing_cli)
-    report = fetch_codex(paths.codex)
+    report = fetch_codex(LocalAuth("codex", paths.codex))
     assert report.status == "unavailable"
     assert report.auth_mode == "apiKey"
     assert report.source == "codex-env"
@@ -278,7 +276,7 @@ def test_codex_handshake_failure_falls_back_to_local_auth_and_closes_rpc(
             closed.append(True)
 
     monkeypatch.setattr("agent_usage.providers.CodexRPC", FailingHandshakeRPC)
-    report = fetch_codex(paths.codex)
+    report = fetch_codex(LocalAuth("codex", paths.codex))
     assert closed == [True]
     assert report.status == "unavailable"
     assert report.auth_mode == "apiKey"
@@ -315,7 +313,7 @@ def test_codex_handshake_failure_preserves_error_without_non_subscription_auth(
 
     monkeypatch.setattr("agent_usage.providers.CodexRPC", FailingHandshakeRPC)
     with pytest.raises(ProbeError, match="Codex initialize failed"):
-        fetch_codex(paths.codex)
+        fetch_codex(LocalAuth("codex", paths.codex))
     assert closed == [True]
 
 
@@ -346,7 +344,7 @@ def test_codex_rate_limits_failure_after_chatgpt_auth_never_falls_back_to_api_ke
 
     monkeypatch.setattr("agent_usage.providers.CodexRPC", FailingRateLimitsRPC)
     with pytest.raises(ProbeError, match="rateLimits/read timed out"):
-        fetch_codex(paths.codex)
+        fetch_codex(LocalAuth("codex", paths.codex))
     assert closed == [True]
 
 
@@ -359,7 +357,7 @@ def test_codex_config_toml_inspection_never_leaks_keys(paths):
         'experimental_bearer_token = "secret-toml-token"\n',
         encoding="utf-8",
     )
-    assert codex_auth_inspection(paths.codex) == ("customGateway", "codex-config")
+    assert LocalAuth("codex", paths.codex).inspect() == ("customGateway", "codex-config")
 
 
 @pytest.mark.parametrize(
@@ -410,13 +408,13 @@ def test_claude_non_subscription_modes_skip_network_and_redact_secrets(
     monkeypatch.setattr(
         "urllib.request.build_opener", lambda *args: pytest.fail("Network attempted")
     )
-    report = fetch_claude(paths.claude)
+    report = fetch_claude(LocalAuth("claude", paths.claude))
     serialized = json.dumps(report.to_dict())
     assert report.status == "unavailable"
     assert report.auth_mode == expected_mode
     assert report.source == expected_source
     assert report.error is None
-    assert claude_auth_inspection(paths.claude) == (expected_mode, expected_source)
+    assert LocalAuth("claude", paths.claude).inspect() == (expected_mode, expected_source)
     for secret in (
         "test-ant-sentinel",
         "test-bearer-sentinel",
@@ -582,7 +580,7 @@ def test_antigravity_cli_invocation_handles_credits_fallback_and_sanitizes_error
         return subprocess.CompletedProcess(cmd, 1, "", "credits endpoint unavailable")
 
     monkeypatch.setattr("agent_usage.providers.subprocess.run", fake_run)
-    report = fetch_antigravity(paths.antigravity)
+    report = fetch_antigravity(LocalAuth("antigravity", paths.antigravity))
     assert len(calls) == 2
     assert report.windows[1].used_percent == 24.5
     assert report.credits == []
@@ -597,7 +595,7 @@ def test_antigravity_cli_invocation_handles_credits_fallback_and_sanitizes_error
         ),
     )
     with pytest.raises(ProbeError, match="unsupported response"):
-        fetch_antigravity(paths.antigravity)
+        fetch_antigravity(LocalAuth("antigravity", paths.antigravity))
 
     def unauth_run(cmd, **kwargs):
         err = {"status": "ERROR", "error": "authentication required for private-user@example.test"}
@@ -605,7 +603,7 @@ def test_antigravity_cli_invocation_handles_credits_fallback_and_sanitizes_error
 
     monkeypatch.setattr("agent_usage.providers.subprocess.run", unauth_run)
     with pytest.raises(ProbeError, match="authentication required") as exc_info:
-        fetch_antigravity(paths.antigravity)
+        fetch_antigravity(LocalAuth("antigravity", paths.antigravity))
     assert "private-user@example.test" not in str(exc_info.value)
     assert "secret-agy-stderr" not in str(exc_info.value)
 
@@ -684,13 +682,13 @@ def test_antigravity_non_subscription_modes_skip_cli_and_redact_secrets(
         "agent_usage.providers.subprocess.run",
         lambda *a, **kw: pytest.fail("CLI subprocess attempted in non-subscription mode"),
     )
-    report = fetch_antigravity(paths.antigravity)
+    report = fetch_antigravity(LocalAuth("antigravity", paths.antigravity))
     serialized = json.dumps(report.to_dict())
     assert report.status == "unavailable"
     assert report.auth_mode == expected_mode
     assert report.source == expected_source
     assert report.error is None
-    assert antigravity_auth_inspection(paths.antigravity) == (expected_mode, expected_source)
+    assert LocalAuth("antigravity", paths.antigravity).inspect() == (expected_mode, expected_source)
     assert "test-gem-sentinel" not in serialized
     assert "test-gem-gw-sentinel" not in serialized
 
@@ -707,7 +705,7 @@ def test_antigravity_queries_usage_and_credits_concurrently_with_full_timeout(pa
         return subprocess.CompletedProcess(cmd, 0, json.dumps(_agy_credits_envelope(125)), "")
 
     monkeypatch.setattr("agent_usage.providers.subprocess.run", concurrent_run)
-    report = fetch_antigravity(paths.antigravity, timeout=7.5)
+    report = fetch_antigravity(LocalAuth("antigravity", paths.antigravity), timeout=7.5)
     assert timeouts == [7.5, 7.5]
     assert len(report.windows) == 4
     assert report.credits[0].balance == "125"
