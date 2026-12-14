@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from operator import attrgetter
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import NamedTuple
 
 from .antigravity import parse_antigravity_db
 from .cache import REBUILD_HINT, CacheError, index_lock
@@ -147,6 +148,51 @@ def _read_schema(db: sqlite3.Connection) -> set[str]:
     return actual
 
 
+class _Checkpoint(NamedTuple):
+    identity: str
+    offset: int
+    mtime_ns: int
+    anchor: str
+    state: dict
+    issues: dict[str, int]
+
+    @classmethod
+    def load(cls, row: tuple | None) -> "_Checkpoint | None":
+        if row is None:
+            return None
+        _, identity, offset, mtime_ns, anchor, state_json, issues_json = row
+        try:
+            state, issues = json.loads(state_json), json.loads(issues_json)
+            if (
+                not isinstance(state, dict)
+                or not isinstance(issues, dict)
+                or any(type(n) is not int or n < 0 for n in issues.values())
+                or type(offset) is not int
+                or offset < 0
+            ):
+                raise ValueError("Invalid checkpoint")
+        except (ValueError, TypeError) as exc:
+            raise CacheError(f"Usage index checkpoint is damaged. {REBUILD_HINT}") from exc
+        if state.get("parser_version") != PARSER_VERSION:
+            return None
+        return cls(identity, offset, mtime_ns, anchor, state, issues)
+
+    def save(self, db: sqlite3.Connection, filename: str, provider: str) -> None:
+        db.execute(
+            "INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?,?)",
+            (
+                filename,
+                provider,
+                self.identity,
+                self.offset,
+                self.mtime_ns,
+                self.anchor,
+                json.dumps(self.state),
+                json.dumps(self.issues),
+            ),
+        )
+
+
 class Index:
     def __init__(self, cache: Path):
         self._resources = ExitStack()
@@ -225,16 +271,11 @@ class Index:
             "issues": {},
             "providers": {},
         }
-        saved_rows = {
-            row[0]: row[1:]
-            for row in self.db.execute(
-                "SELECT path,identity,offset,mtime_ns,anchor,state,issues FROM files"
-            )
-        }
+        sources = [(provider, paths.files(provider)) for provider in providers]
+        saved_rows = self._checkpoint_rows([str(path) for _, files in sources for path in files])
         active: list[Path] = []
         total_issues: Counter = Counter()
-        for provider in providers:
-            files = paths.files(provider)
+        for provider, files in sources:
             sync_one = self._sync_sqlite_file if provider == "antigravity" else self._sync_file
             summary = {
                 "files": len(files),
@@ -244,7 +285,8 @@ class Index:
             issues: Counter = Counter()
             for path in files:
                 try:
-                    updated, read, found = sync_one(path, provider, saved_rows.get(str(path)))
+                    saved = _Checkpoint.load(saved_rows.get(str(path)))
+                    updated, read, found = sync_one(path, provider, saved)
                     result["files_updated"] += updated
                     result["bytes_read"] += read
                     issues.update(found)
@@ -264,23 +306,20 @@ class Index:
         result["issues"] = dict(total_issues)
         return result, active
 
-    @staticmethod
-    def _load_checkpoint(saved) -> tuple[dict, dict]:
-        if saved is None:
-            return {}, {}
-        try:
-            saved_state, saved_issues = json.loads(saved[4]), json.loads(saved[5])
-            if (
-                not isinstance(saved_state, dict)
-                or not isinstance(saved_issues, dict)
-                or any(type(n) is not int or n < 0 for n in saved_issues.values())
-                or type(saved[1]) is not int
-                or saved[1] < 0
+    def _checkpoint_rows(self, filenames: list[str]) -> dict[str, tuple]:
+        # Snapshot before the first write, even when provider roots overlap.
+        rows = {}
+        batch_size = min(1000, self.db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER))
+        for start in range(0, len(filenames), batch_size):
+            batch = filenames[start : start + batch_size]
+            placeholders = ",".join("?" for _ in batch)
+            for row in self.db.execute(
+                "SELECT path,identity,offset,mtime_ns,anchor,state,issues "
+                f"FROM files WHERE path IN ({placeholders})",
+                batch,
             ):
-                raise ValueError("Invalid checkpoint")
-            return saved_state, saved_issues
-        except (ValueError, TypeError) as exc:
-            raise CacheError(f"Usage index checkpoint is damaged. {REBUILD_HINT}") from exc
+                rows[row[0]] = row
+        return rows
 
     @staticmethod
     def _sqlite_anchor(handle, path: Path, size: int, mtime_ns: int) -> tuple[str, int]:
@@ -295,23 +334,21 @@ class Index:
         return hashlib.sha256(payload).hexdigest(), wal_size
 
     def _sync_sqlite_file(
-        self, path: Path, provider: str, saved: tuple | None = None
+        self, path: Path, provider: str, saved: _Checkpoint | None
     ) -> tuple[int, int, dict]:
         filename = str(path)
-        saved_state, saved_issues = self._load_checkpoint(saved)
         with path.open("rb") as handle:
             stat = os.fstat(handle.fileno())
             identity = f"{stat.st_dev}:{stat.st_ino}"
             anchor, wal_size = self._sqlite_anchor(handle, path, stat.st_size, stat.st_mtime_ns)
         if (
             saved is not None
-            and saved_state.get("parser_version") == PARSER_VERSION
-            and saved[0] == identity
-            and saved[1] == stat.st_size
-            and saved[2] == stat.st_mtime_ns
-            and saved[3] == anchor
+            and saved.identity == identity
+            and saved.offset == stat.st_size
+            and saved.mtime_ns == stat.st_mtime_ns
+            and saved.anchor == anchor
         ):
-            return 0, 0, dict(saved_issues)
+            return 0, 0, saved.issues
         events, issues = parse_antigravity_db(path)
         with self.db:
             self.db.execute("DELETE FROM events WHERE path=?", (filename,))
@@ -320,50 +357,38 @@ class Index:
                     self.add(filename, event)
                 except OverflowError:
                     issues["invalid_record"] += 1
-            self.db.execute(
-                "INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?,?)",
-                (
-                    filename,
-                    provider,
-                    identity,
-                    stat.st_size,
-                    stat.st_mtime_ns,
-                    anchor,
-                    json.dumps({"parser_version": PARSER_VERSION}),
-                    json.dumps(dict(issues)),
-                ),
-            )
+            _Checkpoint(
+                identity,
+                stat.st_size,
+                stat.st_mtime_ns,
+                anchor,
+                {"parser_version": PARSER_VERSION},
+                issues,
+            ).save(self.db, filename, provider)
         return 1, stat.st_size + wal_size, dict(issues)
 
     def _sync_file(
-        self, path: Path, provider: str, saved: tuple | None = None
+        self, path: Path, provider: str, saved: _Checkpoint | None
     ) -> tuple[int, int, dict]:
         filename = str(path)
-        saved_state, saved_issues = self._load_checkpoint(saved)
         with path.open("rb") as handle:
             stat = os.fstat(handle.fileno())
             identity = f"{stat.st_dev}:{stat.st_ino}"
-            offset, state = 0, {"parser_version": PARSER_VERSION}
-            issues: Counter[str] = Counter()
-            reusable = (
+            if (
                 saved is not None
-                and saved_state.get("parser_version") == PARSER_VERSION
-                and saved[0] == identity
-                and stat.st_size >= saved[1]
-                and not (stat.st_size == saved[1] and stat.st_mtime_ns != saved[2])
-                and self.anchor(handle, saved[1]) == saved[3]
-            )
-            if reusable:
-                assert saved is not None
-                offset, state, issues = (
-                    saved[1],
-                    dict(saved_state),
-                    Counter(saved_issues),
-                )
-                if stat.st_size == offset and stat.st_mtime_ns == saved[2]:
-                    return 0, 0, dict(issues)
+                and saved.identity == identity
+                and stat.st_size >= saved.offset
+                and (stat.st_size > saved.offset or stat.st_mtime_ns == saved.mtime_ns)
+                and self.anchor(handle, saved.offset) == saved.anchor
+            ):
+                if stat.st_size == saved.offset:
+                    return 0, 0, saved.issues
+                offset, state, issues = saved.offset, saved.state, Counter(saved.issues)
+            else:
+                offset, state, issues = 0, {"parser_version": PARSER_VERSION}, Counter()
+                saved = None
             with self.db:
-                if not reusable:
+                if saved is None:
                     self.db.execute("DELETE FROM events WHERE path=?", (filename,))
                 start = offset
                 pending_issues: Counter[str] = Counter()
@@ -394,18 +419,8 @@ class Index:
                     except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
                         issues["invalid_record"] += 1
                 anchor = self.anchor(handle, offset)
-                self.db.execute(
-                    "INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?,?)",
-                    (
-                        filename,
-                        provider,
-                        identity,
-                        offset,
-                        stat.st_mtime_ns,
-                        anchor,
-                        json.dumps(state),
-                        json.dumps(issues),
-                    ),
+                _Checkpoint(identity, offset, stat.st_mtime_ns, anchor, state, issues).save(
+                    self.db, filename, provider
                 )
             pending = stat.st_size - offset
             reported = dict(issues)
