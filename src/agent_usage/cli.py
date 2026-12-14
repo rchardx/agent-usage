@@ -14,15 +14,11 @@ from rich.console import Console
 from tzlocal import get_localzone
 
 from . import __version__
+from .auth import CREDENTIAL_FILES, LocalAuth
 from .cache import CacheError, cache_error_message
 from .index import Index, rebuild_index
 from .paths import Paths
 from .pricing import load_pricing
-from .providers import (
-    antigravity_auth_inspection,
-    claude_auth_inspection,
-    codex_auth_inspection,
-)
 from .render import render_quotas, render_tokens
 from .reports import ACCOUNT_PROVIDERS, envelope, period, quotas, summarize
 
@@ -276,9 +272,10 @@ def doctor(
             except (OSError, subprocess.TimeoutExpired):
                 version = "unavailable"
         versions[provider] = {"executable": executable, "version": version}
-    codex_mode, codex_source = codex_auth_inspection(settings.paths.codex)
-    claude_mode, claude_source = claude_auth_inspection(settings.paths.claude)
-    agy_mode, agy_source = antigravity_auth_inspection(settings.paths.antigravity)
+    auth = {}
+    for provider in ACCOUNT_PROVIDERS:
+        mode = LocalAuth(provider, getattr(settings.paths, provider)).inspect()
+        auth[provider] = mode._asdict() if mode else {"auth_mode": None, "source": None}
     result = envelope(
         doctor={
             "version": __version__,
@@ -289,13 +286,9 @@ def doctor(
             "timezone": str(settings.zone),
             "providers": versions,
             "coverage": coverage,
-            "auth": {
-                "codex": {"auth_mode": codex_mode, "source": codex_source},
-                "claude": {"auth_mode": claude_mode, "source": claude_source},
-                "antigravity": {"auth_mode": agy_mode, "source": agy_source},
-            },
+            "auth": auth,
             "claude_credentials_file_present": (
-                settings.paths.claude / ".credentials.json"
+                settings.paths.claude / CREDENTIAL_FILES["claude"]
             ).is_file(),
             "claude_keychain_supported": False,
         }

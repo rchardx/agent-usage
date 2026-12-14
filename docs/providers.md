@@ -37,9 +37,10 @@ those platforms.
   account quota concept applies; they are excluded from quota reports, and
   selecting them for `quota` is an error. Only local token history is available.
 - **Claude Code:** the client-internal `GET https://api.anthropic.com/api/oauth/usage`
-  endpoint, using the existing OAuth credentials file. This is an independently
-  isolated compatibility adapter, not a public API guarantee. Legacy and unified
-  allowance views are deduplicated where their identity and values match.
+  endpoint, using the existing OAuth credentials file. Missing, blank or expired
+  access tokens skip the request. This internal endpoint has no public API
+  guarantee. Legacy and unified allowance views are deduplicated where their
+  identity and values match.
   Recognized windows are `five_hour`, `seven_day`, `seven_day_sonnet`,
   `seven_day_opus`, and the unified `session` / `weekly_all` equivalents.
   Other fields such as `iguana_necktie` are ignored, even if they contain
