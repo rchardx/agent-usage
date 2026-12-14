@@ -800,12 +800,6 @@ def test_antigravity_retry_with_distinct_model_id_uses_retry_model(paths):
     unknown_id_retry = antigravity_usage_blob(
         fresh_input=15, cache_read=0, cache_write=0, model_id=9999, response_id="resp-unknown-id"
     )
-    text_only_primary = antigravity_usage_blob(
-        fresh_input=50, cache_read=0, cache_write=0, model_id=None, response_id="resp-text-primary"
-    )
-    text_only_flash_retry = antigravity_usage_blob(
-        fresh_input=25, cache_read=0, cache_write=0, model_id=312, response_id="resp-text-flash"
-    )
     write_antigravity_db(
         db_path,
         generations=[
@@ -817,16 +811,6 @@ def test_antigravity_retry_with_distinct_model_id_uses_retry_model(paths):
                     model_id=246,
                     usage=primary,
                     retries=[same_id_retry, fallback_flash_retry, unknown_id_retry],
-                ),
-            ),
-            (
-                1,
-                antigravity_gen_blob(
-                    model="gemini-2.5-pro",
-                    display_model="Gemini 2.5 Pro (High)",
-                    model_id=None,
-                    usage=text_only_primary,
-                    retries=[text_only_flash_retry],
                 ),
             ),
         ],
@@ -841,9 +825,38 @@ def test_antigravity_retry_with_distinct_model_id_uses_retry_model(paths):
         20: "gemini-2.5-pro-high",
         30: "gemini-2.5-flash",
         15: "unknown",
-        50: "gemini-2.5-pro-high",
-        25: "gemini-2.5-flash",
     }
+
+
+@pytest.mark.parametrize(
+    ("model", "display", "expected_primary", "expected_retry"),
+    [
+        ("gemini-2.5-pro", "Gemini 2.5 Pro (High)", "gemini-2.5-pro-high", "gemini-2.5-flash"),
+        ("gemini-2.5-flash-high", None, "gemini-2.5-flash-high", "gemini-2.5-flash-high"),
+        ("gemini-2.5-flash-thinking", None, "gemini-2.5-flash-thinking", "gemini-2.5-flash"),
+    ],
+)
+def test_antigravity_flash_retry_with_text_only_primary(
+    paths, model, display, expected_primary, expected_retry
+):
+    primary = antigravity_usage_blob(
+        fresh_input=50, cache_read=0, cache_write=0, model_id=None, response_id="resp-text-primary"
+    )
+    retry = antigravity_usage_blob(
+        fresh_input=25, cache_read=0, cache_write=0, model_id=312, response_id="resp-text-flash"
+    )
+    generation = antigravity_gen_blob(
+        model=model, display_model=display, model_id=None, usage=primary, retries=[retry]
+    )
+    write_antigravity_db(
+        paths.antigravity / "conversations/retry.db", generations=[(0, generation)]
+    )
+
+    with Index(paths.cache) as index:
+        assert index.sync(paths, ["antigravity"])["issues"] == {}
+        by_input = {e["input_tokens"]: e["model"] for e in index.events(paths, ["antigravity"])}
+
+    assert by_input == {50: expected_primary, 25: expected_retry}
 
 
 def test_antigravity_wal_databases_use_consistent_snapshot_and_preserve_index_without_shm(paths):
