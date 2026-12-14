@@ -4,6 +4,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from conftest import claude_usage
+from pricing_samples import catalog
 
 from agent_usage.models import AccountReport, ProbeError
 from agent_usage.parsers import parse_claude
@@ -177,8 +178,6 @@ def test_claude_legacy_and_unified_windows_are_not_duplicated():
 
 
 def test_summarize_merges_group_totals_and_deduplicates_sessions_across_days():
-    from test_pricing import catalog
-
     zone = ZoneInfo("UTC")
     first, _ = parse_claude(
         claude_usage("msg-1", stamp="2026-10-01T23:30:00Z", output=10), {}, "fallback"

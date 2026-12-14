@@ -7,8 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import claude_usage, codex_meta, codex_usage, write_rows
-from test_cli import options
+from conftest import claude_usage, codex_meta, codex_usage, options, write_rows
 from typer.testing import CliRunner
 
 from agent_usage.cache import CacheError, cache_error_message
