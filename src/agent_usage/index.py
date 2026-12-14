@@ -24,7 +24,11 @@ from .parsers import (
 )
 from .paths import Paths
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+INDEX_METRICS = (*METRICS, "claude_fresh_input_tokens")
+# Empty Claude updates contribute counts, but only positive usage owns metadata.
+HAS_USAGE = "(input_tokens>0 OR output_tokens>0)"
+EVENT_TIME = f"MIN(CASE WHEN {HAS_USAGE} THEN timestamp END)"
 MAX_LINE_BYTES = 32 * 1024 * 1024
 PARSERS = {"codex": parse_codex, "claude": parse_claude, "pi": parse_pi, "omp": parse_omp}
 
@@ -57,7 +61,7 @@ class Index:
 
     def _initialize(self):
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, 1, SCHEMA_VERSION):
+        if version not in (0, 1, 2, SCHEMA_VERSION):
             raise CacheError(f"Unsupported usage index schema. {REBUILD_HINT}")
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS files (
@@ -72,7 +76,7 @@ class Index:
                 output_tokens INTEGER NOT NULL,
                 cache_read_tokens INTEGER, cache_write_tokens INTEGER, reasoning_tokens INTEGER,
                 cache_write_5m_tokens INTEGER, cache_write_1h_tokens INTEGER,
-                request_input_tokens INTEGER,
+                request_input_tokens INTEGER, claude_fresh_input_tokens INTEGER,
                 PRIMARY KEY(path, provider, event_id)
             );
             CREATE INDEX IF NOT EXISTS event_time ON events(timestamp);
@@ -84,6 +88,8 @@ class Index:
         columns = {row[1] for row in self.db.execute("PRAGMA table_info(events)")}
         if version == 1 and "request_input_tokens" not in columns:
             self.db.execute("ALTER TABLE events ADD COLUMN request_input_tokens INTEGER")
+        if version in (1, 2) and "claude_fresh_input_tokens" not in columns:
+            self.db.execute("ALTER TABLE events ADD COLUMN claude_fresh_input_tokens INTEGER")
         if version != SCHEMA_VERSION:
             self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.db.commit()
@@ -119,7 +125,12 @@ class Index:
             f"{key}=CASE WHEN events.{key} IS NULL THEN excluded.{key} "
             f"WHEN excluded.{key} IS NULL THEN events.{key} "
             f"ELSE MAX(events.{key},excluded.{key}) END"
-            for key in METRICS
+            for key in INDEX_METRICS
+        )
+        metadata = ",".join(
+            f"{key}=CASE WHEN events.input_tokens=0 AND events.output_tokens=0 "
+            f"THEN excluded.{key} ELSE events.{key} END"
+            for key in ("session", "model", "project")
         )
         self.db.execute(
             f"INSERT INTO events ({fields}) VALUES ({placeholders}) "
@@ -130,7 +141,10 @@ class Index:
             "WHEN events.request_input_tokens IS NULL THEN excluded.request_input_tokens "
             "WHEN excluded.request_input_tokens IS NULL THEN events.request_input_tokens "
             "ELSE MAX(events.request_input_tokens,excluded.request_input_tokens) END, "
-            "timestamp=MIN(events.timestamp,excluded.timestamp)",
+            f"{metadata}, timestamp=CASE "
+            "WHEN events.input_tokens=0 AND events.output_tokens=0 THEN excluded.timestamp "
+            "WHEN excluded.input_tokens=0 AND excluded.output_tokens=0 THEN events.timestamp "
+            "ELSE MIN(events.timestamp,excluded.timestamp) END",
             list(data.values()),
         )
 
@@ -366,15 +380,35 @@ class Index:
             self.db.executemany("INSERT OR IGNORE INTO active_files VALUES (?)", active)
 
     @staticmethod
-    def _event_columns(alias: str = "") -> str:
-        prefix = f"{alias}." if alias else ""
+    def _event_columns() -> str:
         # Deduplicate copied/archived transcripts using provider request identities.
-        columns = ",".join(f"MAX({prefix}{key}) AS {key}" for key in METRICS)
-        columns += (
-            f",CASE WHEN MIN(COALESCE({prefix}request_input_tokens,0))<0 THEN NULL "
-            f"ELSE MAX({prefix}request_input_tokens) END AS request_input_tokens"
+        return ",".join(
+            [
+                f"{EVENT_TIME} AS timestamp",
+                *(
+                    f"MIN(CASE WHEN {HAS_USAGE} THEN {key} END) AS {key}"
+                    for key in ("session", "model", "project")
+                ),
+                *(f"MAX({key}) AS {key}" for key in INDEX_METRICS),
+                "CASE WHEN MIN(request_input_tokens)<0 THEN -1 "
+                "ELSE MAX(request_input_tokens) END AS request_input_tokens",
+            ]
         )
-        return columns
+
+    @staticmethod
+    def _merged_event(row: sqlite3.Row) -> dict:
+        event = dict(row)
+        fresh = event.pop("claude_fresh_input_tokens")
+        # Reconstruct the parent only after merging both streaming updates and copies.
+        # A partial update may supply either cache count, and iterations always win.
+        if fresh is not None:
+            read, write = event["cache_read_tokens"], event["cache_write_tokens"]
+            event["input_tokens"] = fresh + (read or 0) + (write or 0)
+            if read is not None and write is not None and event["request_input_tokens"] != -1:
+                event["request_input_tokens"] = event["input_tokens"]
+        if event["request_input_tokens"] == -1:
+            event["request_input_tokens"] = None
+        return event
 
     def _fetch_all_active_events(self, providers: list[str]) -> list[dict]:
         if not providers:
@@ -384,14 +418,13 @@ class Index:
         try:
             columns = self._event_columns()
             rows = self.db.execute(
-                f"SELECT provider,event_id,MIN(session) AS session,MIN(timestamp) AS timestamp,"
-                f"MIN(model) AS model,MIN(project) AS project,{columns} "
+                f"SELECT provider,event_id,{columns} "
                 "FROM events JOIN active_files USING(path) "
                 f"WHERE provider IN ({placeholders}) "
-                "GROUP BY provider,event_id",
+                f"GROUP BY provider,event_id HAVING {EVENT_TIME} IS NOT NULL",
                 providers,
             ).fetchall()
-            return [dict(row) for row in rows]
+            return [self._merged_event(row) for row in rows]
         finally:
             self.db.row_factory = None
 
@@ -443,7 +476,7 @@ class Index:
             "SELECT COUNT(*), MIN(ts), MAX(ts) FROM ("
             "SELECT MIN(timestamp) AS ts FROM events JOIN active_files USING(path) "
             f"WHERE provider IN ({placeholders}) "
-            "GROUP BY provider, event_id)",
+            f"AND {HAS_USAGE} GROUP BY provider, event_id)",
             providers,
         ).fetchone()
         indexed_count, earliest, latest = cov_row if cov_row else (0, None, None)
@@ -457,7 +490,7 @@ class Index:
         assert start_utc is not None
         self.db.row_factory = sqlite3.Row
         try:
-            columns = self._event_columns("e")
+            columns = self._event_columns()
             if end_utc is not None:
                 rows = self.db.execute(
                     "WITH candidates AS ("
@@ -466,13 +499,11 @@ class Index:
                     f"WHERE e0.provider IN ({placeholders}) "
                     "AND e0.timestamp >= ? AND e0.timestamp < ?"
                     ") "
-                    "SELECT e.provider,e.event_id,MIN(e.session) AS session,"
-                    "MIN(e.timestamp) AS timestamp,MIN(e.model) AS model,"
-                    f"MIN(e.project) AS project,{columns} "
+                    f"SELECT e.provider,e.event_id,{columns} "
                     "FROM candidates JOIN events e USING(provider,event_id) "
                     "JOIN active_files USING(path) "
                     "GROUP BY e.provider,e.event_id "
-                    "HAVING MIN(e.timestamp) >= ? AND MIN(e.timestamp) < ?",
+                    f"HAVING {EVENT_TIME} >= ? AND {EVENT_TIME} < ?",
                     (*providers, start_utc, end_utc, start_utc, end_utc),
                 ).fetchall()
             else:
@@ -482,16 +513,14 @@ class Index:
                     "FROM events e0 JOIN active_files USING(path) "
                     f"WHERE e0.provider IN ({placeholders}) AND e0.timestamp >= ?"
                     ") "
-                    "SELECT e.provider,e.event_id,MIN(e.session) AS session,"
-                    "MIN(e.timestamp) AS timestamp,MIN(e.model) AS model,"
-                    f"MIN(e.project) AS project,{columns} "
+                    f"SELECT e.provider,e.event_id,{columns} "
                     "FROM candidates JOIN events e USING(provider,event_id) "
                     "JOIN active_files USING(path) "
                     "GROUP BY e.provider,e.event_id "
-                    "HAVING MIN(e.timestamp) >= ?",
+                    f"HAVING {EVENT_TIME} >= ?",
                     (*providers, start_utc, start_utc),
                 ).fetchall()
-            return [dict(row) for row in rows], stats
+            return [self._merged_event(row) for row in rows], stats
         finally:
             self.db.row_factory = None
 

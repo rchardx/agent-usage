@@ -7,11 +7,10 @@ import sqlite3
 from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .models import UsageEvent, iso_time
+from .models import UsageEvent, iso_time, unix_time
 
 METRICS = (
     "input_tokens",
@@ -22,7 +21,7 @@ METRICS = (
     "cache_write_5m_tokens",
     "cache_write_1h_tokens",
 )
-PARSER_VERSION = 5
+PARSER_VERSION = 8
 ANTIGRAVITY_MODEL_IDS = {
     246: "gemini-2.5-pro",
     281: "claude-sonnet-4",
@@ -84,6 +83,20 @@ def digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+def _session_metadata(
+    session: Any, project: Any, fallback_session: str
+) -> tuple[str, str, str | None]:
+    """Keep valid usage and session ownership even if optional metadata is malformed."""
+    warning = None
+    if session is not None and not isinstance(session, str):
+        session = None
+        warning = "invalid_record"
+    if project is not None and not isinstance(project, str):
+        project = None
+        warning = "invalid_record"
+    return session or fallback_session, project or "unknown", warning
+
+
 def parse_codex(
     row: dict, state: dict, fallback_session: str
 ) -> tuple[UsageEvent | None, str | None]:
@@ -95,20 +108,28 @@ def parse_codex(
         # Ownership belongs to the first metadata record, including after index resume.
         if state.get("session_meta_seen"):
             return None, None
+        session, project, warning = _session_metadata(
+            payload.get("id") or payload.get("session_id"), payload.get("cwd"), fallback_session
+        )
         state.update(
             session_meta_seen=True,
-            session=payload.get("id") or payload.get("session_id") or fallback_session,
-            project=payload.get("cwd", "unknown"),
+            session=session,
+            project=project,
             model_provider=payload.get("model_provider"),
             forked=bool(payload.get("forked_from_id")),
-            started_at=iso_time(payload.get("timestamp")),
         )
-        return None, None
+        # Claim ownership before parsing the optional fork cutoff, which may be invalid.
+        state["started_at"] = iso_time(payload.get("timestamp"))
+        return None, warning
     if row.get("type") == "turn_context":
         state["model"] = payload.get("model", "unknown")
-        state["project"] = payload.get("cwd", state.get("project", "unknown"))
         if payload.get("model_provider"):
             state["model_provider"] = payload["model_provider"]
+        cwd = payload.get("cwd")
+        if cwd is not None and not isinstance(cwd, str):
+            return None, "invalid_record"
+        if cwd:
+            state["project"] = cwd
         return None, None
     if payload.get("type") != "token_count" or not payload.get("info"):
         return None, None
@@ -209,12 +230,12 @@ def parse_claude(
     if fresh is None or output is None:
         return None, "claude_incomplete_usage"
     total_input = fresh + (read or 0) + (write or 0)
-    if total_input + output == 0:
-        return None, None
     timestamp = iso_time(row.get("timestamp"))
     if timestamp is None:
         return None, "missing_timestamp"
-    session = row.get("sessionId") or row.get("session_id") or fallback_session
+    session, project, warning = _session_metadata(
+        row.get("sessionId") or row.get("session_id"), row.get("cwd"), fallback_session
+    )
     request_id, message_id = row.get("requestId"), message.get("id")
     if not request_id and not message_id:
         return None, "claude_missing_request_identity"
@@ -228,8 +249,9 @@ def parse_claude(
         session=session,
         timestamp=timestamp,
         model=clean_model(message.get("model")),
-        project=row.get("cwd") or "unknown",
+        project=project,
         input_tokens=total_input,
+        claude_fresh_input_tokens=fresh,
         output_tokens=output,
         cache_read_tokens=read,
         cache_write_tokens=write,
@@ -242,7 +264,7 @@ def parse_claude(
         multi_request=iterated,
     )
     validate(event)
-    return event, None
+    return event, warning
 
 
 def parse_pi_style(
@@ -253,12 +275,11 @@ def parse_pi_style(
         # Ownership belongs to the first session record, as with codex forks.
         if state.get("session_seen"):
             return None, None
-        state.update(
-            session_seen=True,
-            session=row.get("id") or fallback_session,
-            project=row.get("cwd", "unknown"),
+        session, project, warning = _session_metadata(
+            row.get("id"), row.get("cwd"), fallback_session
         )
-        return None, None
+        state.update(session_seen=True, session=session, project=project)
+        return None, warning
     if row.get("type") == "model_change":
         # pi reports provider + modelId; omp reports model.
         changed = row.get("model") or row.get("modelId")
@@ -410,8 +431,7 @@ def _parse_proto_timestamp(blob: bytes) -> str | None:
     if seconds is None or seconds <= 0:
         return None
     nanos = min(_field_varint(fields, 2) or 0, 999_999_999)
-    dt = datetime.fromtimestamp(seconds, UTC).replace(microsecond=nanos // 1_000)
-    return dt.isoformat()
+    return unix_time(seconds).replace(microsecond=nanos // 1_000).isoformat()
 
 
 @dataclass

@@ -7,6 +7,7 @@ from conftest import (
     agent_session,
     agent_usage,
     antigravity_gen_blob,
+    antigravity_step_blob,
     antigravity_usage_blob,
     claude_usage,
     codex_meta,
@@ -106,6 +107,73 @@ def test_json_cli_and_incremental_reopen(paths):
     assert "PRIVATE-CONVERSATION-SENTINEL" not in result.output
     again = runner.invoke(app, args)
     assert json.loads(again.output)["tokens"]["coverage"]["bytes_read"] == 0
+
+
+def test_claude_partial_updates_use_merged_request_size_for_pricing(paths, monkeypatch):
+    write_rows(
+        paths.claude / "projects/main.jsonl",
+        [
+            claude_usage(cache_read_input_tokens=None),
+            claude_usage(cache_creation_input_tokens=None, cache_creation=None, input_tokens=4),
+        ],
+    )
+    tier = {
+        "input": 2,
+        "output": 3,
+        "cache_read": 1,
+        "cache_write": 4,
+        "tier": {"type": "context", "size": 120},
+    }
+    pricing = Pricing({"anthropic": {"example-model": {"cost": {"tiers": [tier]}}}}, "cached")
+    monkeypatch.setattr("agent_usage.cli.load_pricing", lambda *args, **kwargs: pricing)
+    result = runner.invoke(
+        app, [*options(paths), "tokens", "--since", "2026-10-01", "--until", "2026-10-02", "--json"]
+    )
+    assert result.exit_code == 0, result.output
+    totals = json.loads(result.output)["tokens"]["totals"]
+    assert totals["events"] == 1
+    assert totals["metrics"]["fresh_input_tokens"]["tokens"] == 4
+    assert totals["metrics"]["total_tokens"]["tokens"] == 134
+    # 4 fresh, 100 reads, 5 short writes, 15 long writes and 10 output tokens.
+    assert totals["estimated_cost"]["amount"] == "0.000218"
+
+
+def test_malformed_metadata_and_timestamps_do_not_abort_token_report(paths):
+    write_rows(
+        paths.codex / "sessions/main.jsonl",
+        [
+            codex_meta(),
+            codex_usage(100, 10),
+            {"type": "turn_context", "payload": {"cwd": None}},
+            codex_usage(110, 15, "2026-10-01T00:02:00Z"),
+        ],
+    )
+    write_rows(
+        paths.claude / "projects/main.jsonl",
+        [
+            claude_usage("ok"),
+            claude_usage("bad") | {"cwd": {"bad": "path"}},
+            claude_usage("later"),
+        ],
+    )
+    usage = antigravity_usage_blob()
+    write_antigravity_db(
+        paths.antigravity / "conversations/main.db",
+        steps=[(1, antigravity_step_blob(timestamp=(2**63, 0)))],
+        generations=[
+            (1, antigravity_gen_blob(usage=usage, timestamp=(2**63, 0))),
+            (2, antigravity_gen_blob(usage=usage)),
+        ],
+    )
+    result = runner.invoke(app, [*options(paths), "--no-cost", "tokens", "--all", "--json"])
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)["tokens"]
+    assert report["coverage"]["issues"] == {"invalid_record": 3}
+    assert {g["provider"]: g["events"] for g in report["groups"]} == {
+        "codex": 2,
+        "claude": 3,
+        "antigravity": 1,
+    }
 
 
 def test_offline_default_handles_missing_accounts_and_empty_logs(paths):

@@ -19,7 +19,7 @@ from conftest import (
     write_rows,
 )
 
-from agent_usage.index import Index
+from agent_usage.index import Index, rebuild_index
 from agent_usage.paths import Paths
 
 
@@ -50,6 +50,122 @@ def test_claude_streaming_blocks_subagents_and_cache_breakdown(paths):
     assert sum(row["output_tokens"] for row in events) == 40
     assert sum(row["cache_write_1h_tokens"] for row in events) == 30
     assert b"PRIVATE-CONVERSATION-SENTINEL" not in (paths.cache / "index.sqlite3").read_bytes()
+
+
+@pytest.mark.parametrize("copied", [False, True])
+@pytest.mark.parametrize("iterated", [False, True])
+@pytest.mark.parametrize("zero_update", [None, "first", "last"])
+def test_claude_complementary_cache_updates_survive_append_and_rebuild(
+    paths, copied, iterated, zero_update
+):
+    path = paths.claude / "projects/main.jsonl"
+    first = claude_usage(
+        cache_creation_input_tokens=None,
+        cache_creation=None,
+        iterations=[{"input_tokens": 2}] if iterated else [],
+    )
+    zero = dict(
+        input_tokens=0,
+        output=0,
+        output_tokens_details=None,
+        cache_read_input_tokens=None,
+        cache_creation_input_tokens=0,
+        cache_creation=None,
+    )
+    second = (
+        claude_usage(**zero)
+        if zero_update
+        else claude_usage(cache_read_input_tokens=None, output=30)
+    )
+    if zero_update:
+        second["timestamp"] = "2026-09-30T23:59:59Z"
+        second["message"].pop("model")
+        second["sessionId"] = "a-placeholder"
+        second["cwd"] = "/a-placeholder"
+        first["message"]["model"] = "vendor/model"
+        if zero_update == "first":
+            first, second = second, first
+    write_rows(path, [first, claude_usage("empty", **zero)])
+    with Index(paths.cache) as index:
+        index.sync(paths, ["claude"])
+        events = index.events(paths, ["claude"])
+        if zero_update == "first":
+            assert not events
+        else:
+            (partial,) = events
+            assert partial["input_tokens"] == 102
+            assert partial["cache_write_tokens"] is partial["request_input_tokens"] is None
+
+    target = paths.claude / "projects/copy.jsonl" if copied else path
+    with target.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(json.dumps(second) + "\n")
+    with Index(paths.cache) as index:
+        assert index.sync(paths, ["claude"])["files_updated"] == 1
+        (merged,) = index.events(paths, ["claude"])
+        if zero_update:
+            assert merged["model"] == "vendor/model"
+            assert merged["session"] == "claude-session"
+            assert merged["project"] == "/example"
+            assert merged["timestamp"] == "2026-10-01T00:01:00+00:00"
+        expected_input = 102 if zero_update else 122
+        assert merged["input_tokens"] == expected_input
+        assert merged["cache_read_tokens"] == 100
+        assert merged["cache_write_tokens"] == (0 if zero_update else 20)
+        assert merged["output_tokens"] == (10 if zero_update else 30)
+        assert merged["request_input_tokens"] == (None if iterated else expected_input)
+        assert index.sync(paths, ["claude"])["bytes_read"] == 0
+
+    rebuild_index(paths, ["claude"])
+    with Index(paths.cache) as index:
+        start = datetime(2026, 10, 1, tzinfo=ZoneInfo("UTC"))
+        for end in (None, datetime(2026, 10, 2, tzinfo=ZoneInfo("UTC"))):
+            selected, stats = index.coverage_events(paths, ["claude"], start, end)
+            assert selected == [merged]
+            assert stats["indexed_events"] == 1
+            assert stats["earliest_record"] == stats["latest_record"] == merged["timestamp"]
+
+
+def test_v5_checkpoint_reparses_claude_components(paths):
+    write_rows(
+        paths.claude / "projects/main.jsonl",
+        [
+            claude_usage(cache_creation_input_tokens=None, cache_creation=None),
+            claude_usage(cache_read_input_tokens=None),
+        ],
+    )
+    with Index(paths.cache) as index:
+        index.sync(paths, ["claude"])
+        index.db.execute("UPDATE files SET state=?", (json.dumps({"parser_version": 5}),))
+        index.db.execute("UPDATE events SET input_tokens=102, request_input_tokens=NULL")
+        index.db.execute("ALTER TABLE events DROP COLUMN claude_fresh_input_tokens")
+        index.db.execute("PRAGMA user_version=2")
+        index.db.commit()
+    with Index(paths.cache) as index:
+        assert index.sync(paths, ["claude"])["files_updated"] == 1
+        (event,) = index.events(paths, ["claude"])
+        assert event["input_tokens"] == event["request_input_tokens"] == 122
+
+
+def test_malformed_session_metadata_preserves_ownership_and_usage(paths):
+    write_rows(
+        paths.codex / "sessions/child.jsonl",
+        [codex_meta("child", cwd={}), codex_meta("parent"), codex_usage(100, 10)],
+    )
+    stem = "2026-10-01T00-00-00-000Z_example"
+    write_rows(
+        paths.pi / f"sessions/{stem}.jsonl",
+        [agent_session(session=["invalid"], cwd=None), agent_session("parent"), agent_usage()],
+    )
+    with Index(paths.cache) as index:
+        for expected_updates in (2, 0):
+            coverage = index.sync(paths, ["codex", "pi"])
+            assert coverage["files_updated"] == expected_updates
+            assert coverage["issues"] == {"invalid_record": 2}
+            events = index.events(paths, ["codex", "pi"])
+            assert {e["provider"]: (e["session"], e["project"]) for e in events} == {
+                "codex": ("child", "unknown"),
+                "pi": (stem, "unknown"),
+            }
 
 
 def test_incremental_append_and_unfinished_last_line(paths):
@@ -151,25 +267,32 @@ def test_pending_oversized_row_does_not_inflate_issue_count(paths, monkeypatch):
     assert first["issues"]["oversized_line"] == second["issues"]["oversized_line"] == 1
 
 
-def test_codex_fork_keeps_child_identity_when_parent_metadata_is_replayed(paths):
+@pytest.mark.parametrize("timestamp", ["2026-10-01T00:02:00Z", 10**30])
+def test_codex_fork_keeps_child_identity_when_parent_metadata_is_replayed(paths, timestamp):
     path = paths.codex / "sessions/child.jsonl"
+    first = codex_usage(100, 10, "2026-10-01T00:03:00Z")
+    first["payload"]["info"]["last_token_usage"] = codex_usage(30, 4)["payload"]["info"][
+        "last_token_usage"
+    ]
     write_rows(
         path,
         [
-            codex_meta("child", forked_from_id="parent", timestamp="2026-10-01T00:02:00Z"),
+            codex_meta("child", forked_from_id="parent", timestamp=timestamp),
             codex_meta("parent"),
-            codex_usage(100, 10, "2026-10-01T00:03:00Z"),
+            first,
         ],
     )
     with Index(paths.cache) as index:
-        index.sync(paths, ["codex"])
+        coverage = index.sync(paths, ["codex"])
+        assert coverage["issues"].get("invalid_record", 0) == int(timestamp == 10**30)
+        assert coverage["issues"]["codex_fork_baseline_excluded"] == 1
         with path.open("a") as handle:
             handle.write(json.dumps(codex_meta("parent")) + "\n")
             handle.write(json.dumps(codex_usage(220, 30, "2026-10-01T00:04:00Z")) + "\n")
         index.sync(paths, ["codex"])
         events = index.events(paths, ["codex"])
     assert {event["session"] for event in events} == {"child"}
-    assert sum(event["input_tokens"] for event in events) == 220
+    assert sum(event["input_tokens"] for event in events) == 150
 
 
 def test_parser_version_change_rebuilds_existing_index(paths):
@@ -196,12 +319,13 @@ def test_v1_index_migrates_and_reparses_request_boundaries(paths):
         state["parser_version"] = 2
         index.db.execute("UPDATE files SET state=?", (json.dumps(state),))
         index.db.execute("ALTER TABLE events DROP COLUMN request_input_tokens")
+        index.db.execute("ALTER TABLE events DROP COLUMN claude_fresh_input_tokens")
         index.db.execute("PRAGMA user_version=1")
         index.db.commit()
     with Index(paths.cache) as index:
         result = index.sync(paths, ["codex"])
         events = index.events(paths, ["codex"])
-        assert index.db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert index.db.execute("PRAGMA user_version").fetchone()[0] == 3
     assert result["files_updated"] == 1
     assert len(events) == 1
     assert events[0]["input_tokens"] == events[0]["request_input_tokens"] == 100
