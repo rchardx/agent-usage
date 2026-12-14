@@ -6,6 +6,7 @@ import threading
 import time
 import urllib.error
 from importlib.metadata import version
+from pathlib import Path
 
 import pytest
 
@@ -21,6 +22,7 @@ from agent_usage.providers import (
     normalize_claude,
     normalize_codex,
 )
+from agent_usage.reports import account_report
 
 
 @pytest.mark.parametrize("unknown", ["iguana_necktie", "seven_day_future", "future_allowance"])
@@ -86,8 +88,18 @@ def credentials(paths, **extra):
     )
 
 
-def test_claude_request_stays_on_expected_origin_and_normalizes(paths, monkeypatch):
+def test_claude_live_query_reads_credentials_once_and_uses_expected_origin(paths, monkeypatch):
     credentials(paths)
+    read_text = Path.read_text
+    credential_reads = 0
+
+    def track_reads(path, *args, **kwargs):
+        nonlocal credential_reads
+        if path == paths.claude / ".credentials.json":
+            credential_reads += 1
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", track_reads)
 
     class Opener:
         def open(self, request, timeout):
@@ -98,9 +110,10 @@ def test_claude_request_stays_on_expected_origin_and_normalizes(paths, monkeypat
             return io.BytesIO(b'{"five_hour":{"utilization":12,"resets_at":null}}')
 
     monkeypatch.setattr("urllib.request.build_opener", lambda handler: Opener())
-    report = fetch_claude(LocalAuth("claude", paths.claude))
-    assert report.windows[0].used_percent == 12
-    assert "secret-test-token" not in json.dumps(report.to_dict())
+    report = account_report(paths, "claude", refresh=False, offline=False, timeout=10)
+    assert credential_reads == 1
+    assert report["windows"][0]["used_percent"] == 12
+    assert "secret-test-token" not in json.dumps(report)
     assert NoRedirect().redirect_request(None, None, 302, None, None, "https://other.test") is None
 
 
@@ -123,12 +136,16 @@ def test_claude_429_does_not_print_body_or_credentials(paths, monkeypatch):
     assert "secret-test-token" not in str(error.value)
 
 
-def test_expired_credentials_do_not_trigger_refresh_or_network(paths, monkeypatch):
-    credentials(paths, expiresAt=1)
+@pytest.mark.parametrize(
+    ("overrides", "error"),
+    [({"expiresAt": 1}, "expired"), ({"accessToken": " \t "}, "credentials unavailable")],
+)
+def test_invalid_claude_credentials_skip_network(paths, monkeypatch, overrides, error):
+    credentials(paths, **overrides)
     monkeypatch.setattr(
         "urllib.request.build_opener", lambda *args: pytest.fail("Network attempted")
     )
-    with pytest.raises(ProbeError, match="expired"):
+    with pytest.raises(ProbeError, match=error):
         fetch_claude(LocalAuth("claude", paths.claude))
 
 
