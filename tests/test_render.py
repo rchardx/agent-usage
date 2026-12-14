@@ -5,8 +5,8 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
+from pricing_samples import catalog, event
 from rich.console import Console
-from test_pricing import catalog, event
 
 from agent_usage.models import AccountReport
 from agent_usage.providers import non_subscription_account
@@ -48,20 +48,17 @@ def test_compact_token_units(number, expected):
     assert compact_number(number) == expected
 
 
+def token_report(events, group="provider"):
+    coverage = {"files": 1, "providers": {}, "issues": {}}
+    return summarize(
+        events, None, datetime(2026, 11, 1, tzinfo=UTC), group, UTC, coverage, catalog()
+    )
+
+
 @pytest.mark.parametrize("width", [80, 160])
 def test_report_uses_terminal_width_and_keeps_cost_and_units_visible(width):
-    report = summarize(
-        [event()],
-        None,
-        datetime(2026, 11, 1, tzinfo=UTC),
-        "provider",
-        UTC,
-        {"files": 1, "providers": {}, "issues": {}},
-        catalog(),
-    )
-    stream = io.StringIO()
-    render_tokens(report, Console(file=stream, width=width, color_system=None))
-    text = stream.getvalue()
+    text = render(token_report([event()]), width)
+    assert "Unpriced records:" not in text
     assert "1.10M" in text
     assert "$1.97" in text
     assert "Last 30" not in text  # explicit all-history input is not relabeled
@@ -93,7 +90,7 @@ def render(report, width, **options):
 
 
 @pytest.mark.parametrize("width", [60, 80, 120, 200])
-def test_daily_view_has_one_row_per_day_and_fits_width(width):
+def test_daily_rows_and_footer_align_within_terminal_width(width):
     text = render(daily_report(), width)
     rows = [line for line in text.splitlines() if line.strip().startswith("2026-10-0")]
     assert [row.split()[0] for row in rows] == ["2026-10-01", "2026-10-02", "2026-10-03"]
@@ -101,6 +98,18 @@ def test_daily_view_has_one_row_per_day_and_fits_width(width):
     assert rows[1].split()[1:3] == ["Fri", "0.00"]  # empty days stay visible
     assert "Token breakdown" not in text
     assert max(map(len, text.splitlines())) == width
+
+    footer = next(line for line in text.splitlines() if line.strip().startswith("Total "))
+    # A partial cost has a trailing *, an empty day has no unit, and totals have units.
+    columns = decimal_columns(rows[0])
+    assert columns and columns == decimal_columns(rows[2]) == decimal_columns(footer)
+    assert decimal_columns(rows[1]) <= columns
+    assert all(row.index("2026-") == footer.index("Total") for row in rows)
+    if width == 200:
+        assert rows[0].index("█") == rows[2].index("█")
+        # Only Codex has a price on the mixed day.
+        assert "≥$1.97*" in rows[0]
+        assert "Cache hit" in text and "60.00%" in rows[0]
 
 
 @pytest.mark.parametrize("priced", [False, True])
@@ -140,26 +149,11 @@ def test_daily_view_merges_costs_and_marks_partial_days():
     assert "DAILY AVERAGE" in text
 
 
-def test_daily_view_lists_partial_claude_cost_as_subtotal():
-    # Only codex has a catalog price, so the mixed day is a known subtotal.
-    text = render(daily_report(), 200)
-    first = next(line for line in text.splitlines() if line.strip().startswith("2026-10-01"))
-    assert "≥$1.97*" in first
-    assert "Cache hit" in text and "60.00%" in first
-
-
 @pytest.mark.parametrize("width", [60, 80, 160])
 @pytest.mark.parametrize("detail", [False, True])
 def test_unpriced_records_show_agent_model_count_and_readable_reason(width, detail):
-    report = summarize(
-        [event(model="codex-auto-review") for _ in range(36)] + [event()],
-        None,
-        datetime(2026, 11, 1, tzinfo=UTC),
-        "day",
-        UTC,
-        {"files": 1, "providers": {}, "issues": {}},
-        catalog(),
-    )
+    rows = [event(model="codex-auto-review") for _ in range(36)] + [event()]
+    report = token_report(rows, "day")
     text = render(report, width, detail=detail)
     normalized = " ".join(text.split())
     assert "Unpriced records:" in text
@@ -168,17 +162,13 @@ def test_unpriced_records_show_agent_model_count_and_readable_reason(width, deta
     assert "≥$1.97*" in text
 
 
-def test_priced_report_has_no_unpriced_warning():
+def test_unpriced_warning_falls_back_to_reasons_when_details_are_missing():
     report = daily_report()
-    report["totals"]["estimated_cost"]["unpriced_details"] = []
-    report["totals"]["estimated_cost"]["unpriced_reasons"] = {}
-    assert "Unpriced records:" not in render(report, 80)
-
-
-def test_older_report_keeps_unpriced_reason_fallback():
-    report = daily_report()
-    del report["totals"]["estimated_cost"]["unpriced_details"]
+    cost = report["totals"]["estimated_cost"]
+    del cost["unpriced_details"]
     assert "Unpriced records: {'model_not_priced': 1}" in render(report, 80)
+    cost.update(unpriced_details=[], unpriced_reasons={})
+    assert "Unpriced records:" not in render(report, 80)
 
 
 @pytest.mark.parametrize(
@@ -249,31 +239,9 @@ def decimal_columns(line):
     return {match.start() + match.group().index(".") for match in NUMBER.finditer(line)}
 
 
-@pytest.mark.parametrize("width", [60, 80, 120, 200])
-def test_daily_decimal_columns_align_across_rows_units_and_footer(width):
-    text = render(daily_report(), width)
-    rows = [line for line in text.splitlines() if line.strip().startswith("2026-10-0")]
-    footer = next(line for line in text.splitlines() if line.strip().startswith("Total "))
-    # A partial cost has a trailing *, an empty day has no unit, and totals have units.
-    columns = decimal_columns(rows[0])
-    assert columns and columns == decimal_columns(rows[2]) == decimal_columns(footer)
-    assert decimal_columns(rows[1]) <= columns
-    assert all(row.index("2026-") == footer.index("Total") for row in rows)
-    if width == 200:
-        assert rows[0].index("█") == rows[2].index("█")
-
-
 @pytest.mark.parametrize("width", [80, 160])
 def test_breakdown_decimals_align_across_metrics_partial_values_and_costs(width):
-    report = summarize(
-        [event(), event(event_id="unpriced", cache_read_tokens=None)],
-        None,
-        datetime(2026, 11, 1, tzinfo=UTC),
-        "provider",
-        UTC,
-        {"files": 1, "providers": {}, "issues": {}},
-        catalog(),
-    )
+    report = token_report([event(), event(event_id="unpriced", cache_read_tokens=None)])
     # Mix complete, partial and unknown metrics within the same numeric column.
     text = render(report, width)
     rows = [
@@ -316,14 +284,12 @@ def test_non_subscription_account_panel_avoids_login_error_noise(
     provider, auth_mode, expected_label, width
 ):
     account = {**non_subscription_account(provider, "test", auth_mode).to_dict(), "age_seconds": 0}
-    other = {
-        **AccountReport(
-            "claude" if provider == "codex" else "codex",
-            "test",
-            status="unavailable",
-            error="Not logged in.",
-        ).to_dict(),
-    }
+    other = AccountReport(
+        "claude" if provider == "codex" else "codex",
+        "test",
+        status="unavailable",
+        error="Not logged in.",
+    ).to_dict()
     stream = io.StringIO()
     render_quotas(
         {"accounts": [account, other]}, Console(file=stream, width=width, color_system=None), UTC

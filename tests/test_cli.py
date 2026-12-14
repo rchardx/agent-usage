@@ -12,9 +12,11 @@ from conftest import (
     claude_usage,
     codex_meta,
     codex_usage,
+    options,
     write_antigravity_db,
     write_rows,
 )
+from pricing_samples import gemini_catalog
 from typer.testing import CliRunner
 
 from agent_usage.cli import app
@@ -75,25 +77,6 @@ def test_unknown_allowances_in_old_caches_never_reach_output(
     else:
         assert "12%" in result.output
         assert "All models" in result.output if provider == "claude" else "Codex" in result.output
-
-
-def options(paths):
-    return [
-        "--codex-home",
-        str(paths.codex),
-        "--claude-home",
-        str(paths.claude),
-        "--antigravity-home",
-        str(paths.antigravity),
-        "--pi-home",
-        str(paths.pi),
-        "--omp-home",
-        str(paths.omp),
-        "--cache-dir",
-        str(paths.cache),
-        "--timezone",
-        "UTC",
-    ]
 
 
 def test_json_cli_and_incremental_reopen(paths):
@@ -213,17 +196,6 @@ def test_token_only_providers_cannot_query_quota(paths, provider):
     assert result.exit_code == 2
 
 
-def test_bad_dates_fail_before_index_creation(paths):
-    result = runner.invoke(app, [*options(paths), "tokens", "--since", "invalid"])
-    assert result.exit_code == 2
-    assert not paths.cache.exists()
-
-
-def test_mutually_exclusive_options(paths):
-    result = runner.invoke(app, [*options(paths), "--offline", "--refresh", "quota"])
-    assert result.exit_code == 2
-
-
 def test_default_range_and_no_cost_skip_price_lookup(paths, monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("Price lookup attempted")
@@ -331,86 +303,59 @@ def test_doctor_reports_non_subscription_auth_without_exposing_secrets(paths, mo
     assert "test-agy-sentinel" not in result.output
 
 
-def test_gemini_tokens_and_costs_across_all_four_harnesses(paths, monkeypatch):
+def test_gemini_tokens_and_costs_across_all_providers(paths, monkeypatch):
     stamp = recent()
-    # 1. Codex with custom google model_provider
+    flash = "gemini-2.5-flash"
     write_rows(
         paths.codex / "sessions/gem.jsonl",
         [
             codex_meta("codex-gem", model_provider="google"),
-            {"type": "turn_context", "payload": {"cwd": "/p", "model": "gemini-2.5-flash"}},
+            {"type": "turn_context", "payload": {"cwd": "/p", "model": flash}},
             codex_usage(1000, 200, stamp=stamp),
         ],
     )
-    # 2. Claude Code via custom gateway running Gemini
-    claude_gem = claude_usage("msg-gem", stamp=stamp, output=200)
-    claude_gem["message"]["model"] = "models/gemini-2.5-flash"
-    claude_gem["message"]["usage"]["cache_creation_input_tokens"] = 0
-    claude_gem["message"]["usage"]["cache_creation"] = {}
-    write_rows(paths.claude / "projects/gem.jsonl", [claude_gem])
-    # 3. pi via direct Google Gemini API
-    pi_gem = agent_usage("resp-pi-gem", stamp=stamp, cacheWrite=0)
-    pi_gem["message"]["provider"] = "google"
-    pi_gem["message"]["model"] = "gemini-2.5-flash"
-    write_rows(
-        paths.pi / "sessions/-p/2026-10-01T00-00-00-000Z_pi.jsonl",
-        [agent_session("pi-s"), pi_gem],
+    claude = claude_usage(
+        "msg-gem",
+        stamp,
+        output=200,
+        model=f"models/{flash}",
+        cache_creation_input_tokens=0,
+        cache_creation={},
     )
-    # 4. omp via OpenRouter Gemini
-    omp_gem = agent_usage("resp-omp-gem", stamp=stamp, cacheWrite=0)
-    omp_gem["message"]["provider"] = "openrouter"
-    omp_gem["message"]["model"] = "google/gemini-2.5-flash"
-    write_rows(
-        paths.omp / "sessions/-p/2026-10-01T00-00-00-000Z_omp.jsonl",
-        [agent_session("omp-s"), omp_gem],
-    )
+    write_rows(paths.claude / "projects/gem.jsonl", [claude])
+    for agent, upstream, model in (
+        ("pi", "google", flash),
+        ("omp", "openrouter", f"google/{flash}"),
+    ):
+        row = agent_usage(f"resp-{agent}", stamp, provider=upstream, model=model, cacheWrite=0)
+        write_rows(
+            getattr(paths, agent) / f"sessions/-p/2026-10-01T00-00-00-000Z_{agent}.jsonl",
+            [agent_session(agent), row],
+        )
 
-    # 5. Antigravity conversation database
-    now_sec = int((datetime.now(UTC) - timedelta(hours=1)).timestamp())
+    usage = antigravity_usage_blob(
+        fresh_input=400,
+        cache_read=600,
+        cache_write=0,
+        total_output=200,
+        visible_output=150,
+        reasoning=50,
+    )
+    generation = antigravity_gen_blob(
+        model=flash, usage=usage, timestamp=(int(datetime.fromisoformat(stamp).timestamp()), 0)
+    )
     write_antigravity_db(
-        paths.antigravity / "conversations/agy-gem.db",
-        generations=[
-            (
-                0,
-                antigravity_gen_blob(
-                    model="gemini-2.5-flash",
-                    usage=antigravity_usage_blob(
-                        fresh_input=400,
-                        cache_read=600,
-                        cache_write=0,
-                        total_output=200,
-                        visible_output=150,
-                        reasoning=50,
-                    ),
-                    timestamp=(now_sec, 0),
-                ),
-            )
-        ],
+        paths.antigravity / "conversations/agy-gem.db", generations=[(0, generation)]
     )
 
-    monkeypatch.setattr(
-        "agent_usage.cli.load_pricing",
-        lambda *args, **kwargs: Pricing(
-            {
-                "google": {
-                    "gemini-2.5-flash": {"cost": {"input": 0.3, "output": 2.5, "cache_read": 0.03}}
-                },
-                "openrouter": {
-                    "google/gemini-2.5-flash": {
-                        "cost": {"input": 0.35, "output": 2.6, "cache_read": 0.035}
-                    }
-                },
-            },
-            "cached",
-            "2026-10-05T00:00:00+00:00",
-        ),
-    )
+    monkeypatch.setattr("agent_usage.cli.load_pricing", lambda *args, **kwargs: gemini_catalog())
     result = runner.invoke(app, [*options(paths), "tokens", "--all", "--by", "model", "--json"])
     assert result.exit_code == 0, result.output
     tokens = json.loads(result.output)["tokens"]
     assert tokens["totals"]["events"] == 5
     assert tokens["totals"]["estimated_cost"]["priced_events"] == 5
-    assert tokens["totals"]["estimated_cost"]["amount"] is not None
+    # Google and OpenRouter charge different rates for the same underlying model.
+    assert tokens["totals"]["estimated_cost"]["amount"] == "0.001839"
     assert tokens["totals"]["estimated_cost"]["unpriced_details"] == []
     grouped = {(g["provider"], g["group"]) for g in tokens["groups"]}
     assert grouped == {

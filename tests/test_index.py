@@ -1,7 +1,9 @@
 import json
 import os
 import sqlite3
+from contextlib import closing
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -18,9 +20,16 @@ from conftest import (
     write_antigravity_db,
     write_rows,
 )
+from pricing_samples import gemini_catalog
 
-from agent_usage.index import Index, rebuild_index
+from agent_usage.index import PARSERS, Index, rebuild_index
 from agent_usage.paths import Paths
+
+
+def indexed_events(paths, providers):
+    with Index(paths.cache) as index:
+        index.sync(paths, providers)
+        return index.events(paths, providers)
 
 
 def test_codex_deltas_duplicate_snapshots_and_copied_logs(paths):
@@ -29,9 +38,7 @@ def test_codex_deltas_duplicate_snapshots_and_copied_logs(paths):
     second = codex_usage(220, 30, "2026-10-01T00:02:00Z")
     write_rows(path, [codex_meta(), first, first, second])
     write_rows(paths.codex / "archived_sessions/copy.jsonl", [codex_meta(), first, first, second])
-    with Index(paths.cache) as index:
-        index.sync(paths, ["codex"])
-        events = index.events(paths, ["codex"])
+    events = indexed_events(paths, ["codex"])
     assert len(events) == 2
     assert sum(row["input_tokens"] for row in events) == 220
     assert sum(row["output_tokens"] for row in events) == 30
@@ -42,9 +49,7 @@ def test_claude_streaming_blocks_subagents_and_cache_breakdown(paths):
     path = paths.claude / "projects/main.jsonl"
     write_rows(path, [claude_usage(), claude_usage(), claude_usage(output=30)])
     write_rows(paths.claude / "projects/session/subagents/agent.jsonl", [claude_usage("msg-child")])
-    with Index(paths.cache) as index:
-        index.sync(paths, ["claude"])
-        events = index.events(paths, ["claude"])
+    events = indexed_events(paths, ["claude"])
     assert len(events) == 2
     assert sum(row["input_tokens"] for row in events) == 244
     assert sum(row["output_tokens"] for row in events) == 40
@@ -250,9 +255,7 @@ def test_codex_counter_reset_counts_last_request_and_reports_uncertainty(paths):
 def test_missing_reasoning_is_unknown_not_zero(paths):
     path = paths.claude / "projects/main.jsonl"
     write_rows(path, [claude_usage(output_tokens_details={})])
-    with Index(paths.cache) as index:
-        index.sync(paths, ["claude"])
-        events = index.events(paths, ["claude"])
+    events = indexed_events(paths, ["claude"])
     assert events[0]["reasoning_tokens"] is None
 
 
@@ -335,9 +338,7 @@ def test_codex_aggregate_delta_does_not_claim_a_single_request_size(paths):
         "output_tokens": 5,
     }
     write_rows(paths.codex / "sessions/a.jsonl", [codex_meta(), codex_usage(100, 10), second])
-    with Index(paths.cache) as index:
-        index.sync(paths, ["codex"])
-        events = sorted(index.events(paths, ["codex"]), key=lambda e: e["timestamp"])
+    events = sorted(indexed_events(paths, ["codex"]), key=lambda e: e["timestamp"])
     assert [e["input_tokens"] for e in events] == [100, 120]
     assert [e["request_input_tokens"] for e in events] == [100, None]
 
@@ -347,9 +348,7 @@ def test_claude_iterations_do_not_claim_a_single_request_size(paths):
         paths.claude / "projects/main.jsonl",
         [claude_usage(), claude_usage("iterated", iterations=[{"input_tokens": 2}])],
     )
-    with Index(paths.cache) as index:
-        index.sync(paths, ["claude"])
-        events = index.events(paths, ["claude"])
+    events = indexed_events(paths, ["claude"])
     assert {e["request_input_tokens"] for e in events} == {122, None}
 
 
@@ -360,9 +359,7 @@ def test_pi_session_usage_and_sidecar_exclusion(paths):
     # Sidecar files next to a session transcript are never transcripts.
     write_rows(root / session / "changes.jsonl", [agent_usage("resp-sidecar")])
     write_rows(root / session / "Forecast.jsonl", [agent_usage("resp-report")])
-    with Index(paths.cache) as index:
-        index.sync(paths, ["pi"])
-        events = index.events(paths, ["pi"])
+    events = indexed_events(paths, ["pi"])
     assert len(events) == 2
     assert events[0]["provider"] == "pi"
     assert events[0]["session"] == "agent-session"
@@ -383,9 +380,7 @@ def test_omp_reasoning_tokens_key_and_response_model_preference(paths):
     del row["message"]["usage"]["reasoning"]
     row["message"]["responseModel"] = "actual-model"
     write_rows(root / "2026-10-01T00-00-00-000Z_def.jsonl", [agent_session("omp-s"), row])
-    with Index(paths.cache) as index:
-        index.sync(paths, ["omp"])
-        events = index.events(paths, ["omp"])
+    events = indexed_events(paths, ["omp"])
     assert len(events) == 1
     assert events[0]["provider"] == "omp"
     assert events[0]["reasoning_tokens"] == 4
@@ -398,9 +393,7 @@ def test_pi_zero_usage_and_identity_fallback(paths):
     no_id = agent_usage("resp-raw")
     del no_id["message"]["responseId"]
     write_rows(root / "2026-10-01T00-00-00-000Z_ghi.jsonl", [zero, no_id])
-    with Index(paths.cache) as index:
-        index.sync(paths, ["pi"])
-        events = index.events(paths, ["pi"])
+    events = indexed_events(paths, ["pi"])
     assert len(events) == 1
     assert events[0]["session"] == "2026-10-01T00-00-00-000Z_ghi"
 
@@ -411,9 +404,7 @@ def test_streaming_and_copied_iteration_records_keep_request_size_unknown(paths)
         [claude_usage(), claude_usage(iterations=[{"input_tokens": 2}])],
     )
     write_rows(paths.claude / "projects/copy.jsonl", [claude_usage()])
-    with Index(paths.cache) as index:
-        index.sync(paths, ["claude"])
-        events = index.events(paths, ["claude"])
+    events = indexed_events(paths, ["claude"])
     assert len(events) == 1
     assert events[0]["request_input_tokens"] is None
 
@@ -432,17 +423,15 @@ def test_codex_custom_model_provider_and_default_openai_namespacing(paths):
         paths.codex / "sessions/openai.jsonl",
         [codex_meta("oai-s", model_provider="openai"), openai_turn, codex_usage(80, 10)],
     )
-    with Index(paths.cache) as index:
-        index.sync(paths, ["codex"])
-        by_session = {e["session"]: e for e in index.events(paths, ["codex"])}
+    by_session = {e["session"]: e for e in indexed_events(paths, ["codex"])}
     assert by_session["gem-s"]["model"] == "google/gemini-2.5-pro"
     assert by_session["oai-s"]["model"] == "gpt-5.4"
 
 
 def test_pi_and_omp_preserve_gateway_prefix_on_slashed_models_and_strip_models_prefix(paths):
-    openrouter_row = agent_usage("resp-or", cacheWrite=0)
-    openrouter_row["message"]["provider"] = "openrouter"
-    openrouter_row["message"]["model"] = "google/gemini-2.5-pro"
+    openrouter_row = agent_usage(
+        "resp-or", provider="openrouter", model="google/gemini-2.5-pro", cacheWrite=0
+    )
 
     vertex_change = {
         "type": "model_change",
@@ -453,8 +442,7 @@ def test_pi_and_omp_preserve_gateway_prefix_on_slashed_models_and_strip_models_p
     del inherited_row["message"]["provider"]
     del inherited_row["message"]["model"]
 
-    overridden_provider_row = agent_usage("resp-ovr", cacheWrite=0)
-    overridden_provider_row["message"]["provider"] = "google"
+    overridden_provider_row = agent_usage("resp-ovr", provider="google", cacheWrite=0)
     del overridden_provider_row["message"]["model"]
 
     write_rows(
@@ -468,18 +456,14 @@ def test_pi_and_omp_preserve_gateway_prefix_on_slashed_models_and_strip_models_p
         ],
     )
 
-    omp_row = agent_usage("resp-omp", cacheWrite=0)
-    omp_row["message"]["provider"] = "google"
-    omp_row["message"]["model"] = "gemini-2.5-flash"
+    omp_row = agent_usage("resp-omp", provider="google", model="gemini-2.5-flash", cacheWrite=0)
     omp_row["message"]["responseModel"] = "models/gemini-2.5-flash"
     write_rows(
         paths.omp / "sessions/-example/2026-10-01T00-00-00-000Z_omp.jsonl",
         [agent_session("omp-gem"), omp_row],
     )
 
-    with Index(paths.cache) as index:
-        index.sync(paths, ["pi", "omp"])
-        events = index.events(paths, ["pi", "omp"])
+    events = indexed_events(paths, ["pi", "omp"])
     models = {(e["provider"], e["model"]) for e in events}
     assert models == {
         ("pi", "openrouter/google/gemini-2.5-pro"),
@@ -490,8 +474,7 @@ def test_pi_and_omp_preserve_gateway_prefix_on_slashed_models_and_strip_models_p
 
 
 def test_claude_gateway_omitted_cache_fields_keep_unknowns_without_dropping_event(paths):
-    gateway_row = claude_usage("msg-gw")
-    gateway_row["message"]["model"] = "models/gemini-2.5-pro"
+    gateway_row = claude_usage("msg-gw", model="models/gemini-2.5-pro")
     gateway_row["message"]["usage"] = {"input_tokens": 50, "output_tokens": 12}
 
     missing_core = claude_usage("msg-bad")
@@ -512,14 +495,10 @@ def test_claude_gateway_omitted_cache_fields_keep_unknowns_without_dropping_even
 
 
 def test_claude_streaming_completion_recovers_request_size_unless_iterated(paths):
-    from test_pricing import gemini_catalog
-
-    partial = claude_usage("msg-stream")
-    partial["message"]["model"] = "models/gemini-2.5-pro"
+    partial = claude_usage("msg-stream", model="models/gemini-2.5-pro")
     partial["message"]["usage"] = {"input_tokens": 200_000, "output_tokens": 10}
 
-    complete = claude_usage("msg-stream", output=50)
-    complete["message"]["model"] = "models/gemini-2.5-pro"
+    complete = claude_usage("msg-stream", output=50, model="models/gemini-2.5-pro")
     complete["message"]["usage"] = {
         "input_tokens": 200_000,
         "cache_read_input_tokens": 100_000,
@@ -547,16 +526,14 @@ def test_claude_streaming_completion_recovers_request_size_unless_iterated(paths
 
     recovered = by_msg[50]
     assert recovered["request_input_tokens"] == 300_000
-    assert gemini_catalog().estimate(recovered)["amount"] is not None
+    assert gemini_catalog().estimate(recovered)["amount"] == Decimal("0.52575")
 
     # A row with iterations stays disqualified even after a later row supplies cache fields.
     assert by_msg[20]["request_input_tokens"] is None
 
 
 def test_parser_v3_checkpoint_rebuilds_for_v4_model_namespaces(paths):
-    row = agent_usage("resp-or", cacheWrite=0)
-    row["message"]["provider"] = "openrouter"
-    row["message"]["model"] = "google/gemini-2.5-pro"
+    row = agent_usage("resp-or", provider="openrouter", model="google/gemini-2.5-pro", cacheWrite=0)
     write_rows(
         paths.pi / "sessions/-example/2026-10-01T00-00-00-000Z_v3.jsonl",
         [agent_session("pi-v3"), row],
@@ -669,9 +646,7 @@ def test_antigravity_sqlite_reads_gen_metadata_step_timestamps_and_keeps_missing
 
     with Index(paths.cache) as index:
         first_cov = index.sync(paths, ["antigravity"])
-        events = sorted(
-            index.events(paths, ["antigravity"]), key=lambda e: (e["timestamp"], e["input_tokens"])
-        )
+        events = index.events(paths, ["antigravity"])
         second_cov = index.sync(paths, ["antigravity"])
 
     assert first_cov["files"] == 3
@@ -711,15 +686,12 @@ def test_antigravity_multi_root_deduplication_and_in_place_sqlite_updates(tmp_pa
     app_root = tmp_path / ".gemini/antigravity"
     ide_root = tmp_path / ".gemini/antigravity-ide"
     usage_a = antigravity_usage_blob(fresh_input=50, cache_read=10, cache_write=0, response_id="r1")
-    write_antigravity_db(
-        cli_root / "conversations/s1.db",
-        generations=[(0, antigravity_gen_blob(model="models/gemini-2.5-pro", usage=usage_a))],
-    )
-    # Identical copy across App and CLI roots deduplicates; root-level DBs are ignored.
-    write_antigravity_db(
-        app_root / "conversations/s1.db",
-        generations=[(0, antigravity_gen_blob(model="models/gemini-2.5-pro", usage=usage_a))],
-    )
+    # Copies across App and CLI roots deduplicate. Root-level databases are ignored.
+    for root in (cli_root, app_root):
+        write_antigravity_db(
+            root / "conversations/s1.db",
+            generations=[(0, antigravity_gen_blob(model="models/gemini-2.5-pro", usage=usage_a))],
+        )
     write_antigravity_db(
         app_root / "unrelated_root_level.db",
         generations=[(0, antigravity_gen_blob(model="gemini-2.5-pro", usage=usage_a))],
@@ -786,41 +758,34 @@ def test_antigravity_corrupt_and_unsupported_databases_report_issues_cleanly(pat
     assert len(events) == 1
 
 
-def test_antigravity_retry_with_distinct_model_id_uses_retry_model(paths):
-    db_path = paths.antigravity / "conversations/retry-models.db"
-    primary = antigravity_usage_blob(
-        fresh_input=80, cache_read=0, cache_write=0, model_id=246, response_id="resp-primary"
-    )
-    same_id_retry = antigravity_usage_blob(
-        fresh_input=20, cache_read=0, cache_write=0, model_id=246, response_id="resp-same-model"
-    )
-    fallback_flash_retry = antigravity_usage_blob(
-        fresh_input=30, cache_read=0, cache_write=0, model_id=312, response_id="resp-flash-retry"
-    )
-    unknown_id_retry = antigravity_usage_blob(
-        fresh_input=15, cache_read=0, cache_write=0, model_id=9999, response_id="resp-unknown-id"
-    )
-    write_antigravity_db(
-        db_path,
-        generations=[
-            (
-                0,
-                antigravity_gen_blob(
-                    model="gemini-2.5-pro",
-                    display_model="Gemini 2.5 Pro (High)",
-                    model_id=246,
-                    usage=primary,
-                    retries=[same_id_retry, fallback_flash_retry, unknown_id_retry],
-                ),
-            ),
-        ],
+def retry_usage(tokens, model_id):
+    return antigravity_usage_blob(
+        fresh_input=tokens,
+        cache_read=0,
+        cache_write=0,
+        model_id=model_id,
+        response_id=f"resp-{tokens}",
     )
 
+
+def retry_models(paths, generation):
+    write_antigravity_db(
+        paths.antigravity / "conversations/retry.db", generations=[(0, generation)]
+    )
     with Index(paths.cache) as index:
         assert index.sync(paths, ["antigravity"])["issues"] == {}
-        by_input = {e["input_tokens"]: e["model"] for e in index.events(paths, ["antigravity"])}
+        return {e["input_tokens"]: e["model"] for e in index.events(paths, ["antigravity"])}
 
-    assert by_input == {
+
+def test_antigravity_retry_with_distinct_model_id_uses_retry_model(paths):
+    generation = antigravity_gen_blob(
+        model="gemini-2.5-pro",
+        display_model="Gemini 2.5 Pro (High)",
+        model_id=246,
+        usage=retry_usage(80, 246),
+        retries=[retry_usage(20, 246), retry_usage(30, 312), retry_usage(15, 9999)],
+    )
+    assert retry_models(paths, generation) == {
         80: "gemini-2.5-pro-high",
         20: "gemini-2.5-pro-high",
         30: "gemini-2.5-flash",
@@ -839,37 +804,28 @@ def test_antigravity_retry_with_distinct_model_id_uses_retry_model(paths):
 def test_antigravity_flash_retry_with_text_only_primary(
     paths, model, display, expected_primary, expected_retry
 ):
-    primary = antigravity_usage_blob(
-        fresh_input=50, cache_read=0, cache_write=0, model_id=None, response_id="resp-text-primary"
-    )
-    retry = antigravity_usage_blob(
-        fresh_input=25, cache_read=0, cache_write=0, model_id=312, response_id="resp-text-flash"
-    )
     generation = antigravity_gen_blob(
-        model=model, display_model=display, model_id=None, usage=primary, retries=[retry]
+        model=model,
+        display_model=display,
+        usage=retry_usage(50, None),
+        retries=[retry_usage(25, 312)],
     )
-    write_antigravity_db(
-        paths.antigravity / "conversations/retry.db", generations=[(0, generation)]
-    )
+    assert retry_models(paths, generation) == {50: expected_primary, 25: expected_retry}
 
-    with Index(paths.cache) as index:
-        assert index.sync(paths, ["antigravity"])["issues"] == {}
-        by_input = {e["input_tokens"]: e["model"] for e in index.events(paths, ["antigravity"])}
 
-    assert by_input == {50: expected_primary, 25: expected_retry}
+def append_generation(writer, idx, response_id, **usage):
+    blob = antigravity_gen_blob(usage=antigravity_usage_blob(response_id=response_id, **usage))
+    with writer:
+        writer.execute("INSERT INTO gen_metadata VALUES (?, ?)", (idx, blob))
 
 
 def test_antigravity_wal_databases_use_consistent_snapshot_and_preserve_index_without_shm(paths):
     conv_dir = paths.antigravity / "conversations"
     clean_wal_db = conv_dir / "clean-wal.db"
-    with sqlite3.connect(clean_wal_db) as conn:
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL)")
-        conn.execute(
-            "INSERT INTO gen_metadata VALUES (0, ?)",
-            (antigravity_gen_blob(usage=antigravity_usage_blob(response_id="clean-1")),),
-        )
-    conn.close()
+    with closing(sqlite3.connect(clean_wal_db)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL)")
+        append_generation(writer, 0, "clean-1")
     assert sorted(p.name for p in conv_dir.iterdir()) == ["clean-wal.db"]
 
     with Index(paths.cache) as index:
@@ -880,19 +836,10 @@ def test_antigravity_wal_databases_use_consistent_snapshot_and_preserve_index_wi
 
         # Active WAL session with uncheckpointed frames uses SQLite WAL read snapshot
         # without creating extra files or mutating .db / -wal bytes.
-        writer = sqlite3.connect(clean_wal_db)
-        try:
+        with closing(sqlite3.connect(clean_wal_db)) as writer:
             writer.execute("PRAGMA journal_mode=WAL")
             writer.execute("PRAGMA wal_autocheckpoint=0")
-            writer.execute(
-                "INSERT INTO gen_metadata VALUES (1, ?)",
-                (
-                    antigravity_gen_blob(
-                        usage=antigravity_usage_blob(fresh_input=45, response_id="active-wal-2")
-                    ),
-                ),
-            )
-            writer.commit()
+            append_generation(writer, 1, "active-wal-2", fresh_input=45)
             wal_path = Path(f"{clean_wal_db}-wal")
             assert wal_path.stat().st_size > 0
             before_names = sorted(p.name for p in conv_dir.iterdir())
@@ -907,23 +854,11 @@ def test_antigravity_wal_databases_use_consistent_snapshot_and_preserve_index_wi
             assert clean_wal_db.read_bytes() == before_db
             assert wal_path.read_bytes() == before_wal
 
-            # Write a 3rd row, save -wal bytes, close cleanly, then plant an orphaned -wal
-            # without -shm: sync must preserve the 2 previously indexed events rather than
-            # creating -shm in source dir or overwriting the index with partial data.
-            writer.execute(
-                "INSERT INTO gen_metadata VALUES (2, ?)",
-                (
-                    antigravity_gen_blob(
-                        usage=antigravity_usage_blob(fresh_input=65, response_id="orphan-wal-3")
-                    ),
-                ),
-            )
-            writer.commit()
+            append_generation(writer, 2, "orphan-wal-3", fresh_input=65)
             orphan_wal_bytes = wal_path.read_bytes()
-        finally:
-            writer.close()
 
-        Path(f"{clean_wal_db}-wal").write_bytes(orphan_wal_bytes)
+        # Restore the WAL without its SHM. Keep the previous index until recovery.
+        wal_path.write_bytes(orphan_wal_bytes)
         assert sorted(p.name for p in conv_dir.iterdir()) == ["clean-wal.db", "clean-wal.db-wal"]
         orphan_cov = index.sync(paths, ["antigravity"])
         assert orphan_cov["issues"] == {"unreadable_file": 1}
@@ -931,7 +866,7 @@ def test_antigravity_wal_databases_use_consistent_snapshot_and_preserve_index_wi
         assert len(index.events(paths, ["antigravity"])) == 2
 
         # Once a client recovers the WAL cleanly, the next sync indexes all 3 rows.
-        Path(f"{clean_wal_db}-wal").unlink()
+        wal_path.unlink()
         recovered = index.sync(paths, ["antigravity"])
         assert recovered["issues"] == {}
         assert len(index.events(paths, ["antigravity"])) == 3
@@ -944,26 +879,17 @@ def test_antigravity_wal_databases_use_consistent_snapshot_and_preserve_index_wi
 def test_antigravity_unreadable_wal_or_db_preserves_index_and_retries_after_chmod(paths):
     conv_dir = paths.antigravity / "conversations"
     db_path = conv_dir / "wal-session.db"
-    writer = sqlite3.connect(db_path)
-    try:
+    with closing(sqlite3.connect(db_path)) as writer:
         writer.execute("PRAGMA journal_mode=WAL")
         writer.execute("PRAGMA wal_autocheckpoint=0")
         writer.execute("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL)")
-        writer.execute(
-            "INSERT INTO gen_metadata VALUES (0, ?)",
-            (antigravity_gen_blob(usage=antigravity_usage_blob(response_id="r1")),),
-        )
-        writer.commit()
+        append_generation(writer, 0, "r1")
 
         with Index(paths.cache) as index:
             assert index.sync(paths, ["antigravity"])["issues"] == {}
             assert len(index.events(paths, ["antigravity"])) == 1
 
-            writer.execute(
-                "INSERT INTO gen_metadata VALUES (1, ?)",
-                (antigravity_gen_blob(usage=antigravity_usage_blob(response_id="r2")),),
-            )
-            writer.commit()
+            append_generation(writer, 1, "r2")
             wal_path = Path(f"{db_path}-wal")
             wal_path.chmod(0o000)
             try:
@@ -979,8 +905,6 @@ def test_antigravity_unreadable_wal_or_db_preserves_index_and_retries_after_chmo
             assert recovered_cov["issues"] == {}
             assert recovered_cov["files_updated"] == 1
             assert len(index.events(paths, ["antigravity"])) == 2
-    finally:
-        writer.close()
 
 
 def test_same_size_rewrite_with_preserved_mtime_is_detected_by_anchor(paths):
@@ -1072,7 +996,7 @@ def test_interrupted_sync_preserves_earlier_completed_file_checkpoints(paths, mo
     write_rows(first_file, [claude_usage("msg-1", output=10)])
     write_rows(second_file, [claude_usage("msg-2", output=20)])
 
-    real_parse = __import__("agent_usage.index", fromlist=["PARSERS"]).PARSERS["claude"]
+    real_parse = PARSERS["claude"]
 
     def interrupt_on_second(row, state, stem):
         if stem == "02-second":
@@ -1081,11 +1005,7 @@ def test_interrupted_sync_preserves_earlier_completed_file_checkpoints(paths, mo
 
     with Index(paths.cache) as index:
         with monkeypatch.context() as mp:
-            mp.setitem(
-                __import__("agent_usage.index", fromlist=["PARSERS"]).PARSERS,
-                "claude",
-                interrupt_on_second,
-            )
+            mp.setitem(PARSERS, "claude", interrupt_on_second)
             with pytest.raises(KeyboardInterrupt):
                 index.sync(paths, ["claude"])
         assert [e["output_tokens"] for e in index.events(paths, ["claude"])] == [10]

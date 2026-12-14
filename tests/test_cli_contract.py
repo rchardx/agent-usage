@@ -4,8 +4,8 @@ import json
 from importlib.metadata import version
 
 import pytest
+from conftest import options
 from rich.text import Text
-from test_cli import options
 from typer.testing import CliRunner
 
 from agent_usage.cli import app
@@ -74,6 +74,7 @@ def test_show_completion_does_not_dispatch_reports(paths, monkeypatch):
         (["unknown-command"], "unknown-command"),
         (["--timezone", "Not/AZone", "tokens"], "Unknown timezone"),
         (["--offline", "--refresh", "tokens"], "cannot be combined"),
+        (["--offline", "--refresh", "quota"], "cannot be combined"),
     ],
 )
 def test_invalid_arguments_fail_cleanly_before_reports(paths, monkeypatch, args, fragment):
@@ -187,14 +188,15 @@ def test_offline_json_is_clean_and_never_fetches(paths, monkeypatch, command, gl
 @pytest.mark.parametrize(
     "args",
     [
-        ["--today", "--all"],
-        ["--month", "--since", "7d"],
-        ["--since", "not-a-date"],
-        ["--since", "2026-10-02", "--until", "2026-10-01"],
+        ["--no-cost", "tokens", "--today", "--all"],
+        ["--no-cost", "tokens", "--month", "--since", "7d"],
+        ["--no-cost", "tokens", "--since", "not-a-date"],
+        ["--no-cost", "tokens", "--since", "2026-10-02", "--until", "2026-10-01"],
+        ["tokens", "--since", "invalid"],
     ],
 )
 def test_invalid_periods_still_exit_two_before_creating_cache(paths, args):
-    result = runner.invoke(app, [*options(paths), "--no-cost", "tokens", *args])
+    result = runner.invoke(app, [*options(paths), *args])
     assert result.exit_code == 2, result.output
     assert result.stdout == ""
     assert "Traceback" not in result.stderr

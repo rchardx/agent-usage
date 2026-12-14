@@ -1,58 +1,15 @@
 import io
 import json
-from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from importlib.metadata import version
 
 import pytest
+from pricing_samples import catalog, event, gemini_catalog, price
 
 from agent_usage.cache import write_json
-from agent_usage.models import UsageEvent
-from agent_usage.pricing import SOURCE, Pricing, load_pricing
+from agent_usage.pricing import SOURCE, Pricing, load_pricing, resolve_catalog
 from agent_usage.reports import summarize
-
-
-def event(**changes):
-    return (
-        asdict(
-            UsageEvent(
-                provider="codex",
-                event_id="e",
-                session="s",
-                timestamp="2026-10-01T00:00:00+00:00",
-                model="test-model",
-                project="test",
-                input_tokens=1000000,
-                output_tokens=100000,
-                cache_read_tokens=600000,
-                cache_write_tokens=100000,
-                reasoning_tokens=40000,
-                request_input_tokens=1000000,
-            )
-        )
-        | changes
-    )
-
-
-def catalog(cost=None, provider="openai"):
-    return Pricing(
-        {
-            provider: {
-                "test-model": {
-                    "cost": cost
-                    or {
-                        "input": 2,
-                        "output": 10,
-                        "cache_read": 0.2,
-                        "cache_write": 2.5,
-                    }
-                }
-            }
-        },
-        "live",
-        "2026-10-05T00:00:00+00:00",
-    )
 
 
 def report_cost(rows, pricing):
@@ -133,14 +90,8 @@ def test_explicit_tiers_use_highest_strictly_exceeded_request_threshold_and_last
 def gateway_catalog():
     return Pricing(
         {
-            "anthropic": {
-                "claude-opus-5-5": {
-                    "cost": {"input": 4, "output": 20, "cache_read": 0.2, "cache_write": 5}
-                }
-            },
-            "moonshotai": {
-                "kimi-k3": {"cost": {"input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3}}
-            },
+            "anthropic": {"claude-opus-5-5": price(4, 20, 0.2, cache_write=5)},
+            "moonshotai": {"kimi-k3": price(3, 15, 0.3, cache_write=3)},
         },
         "live",
         "2026-10-05T00:00:00+00:00",
@@ -162,12 +113,14 @@ def test_unknown_upstream_falls_back_to_first_party_channel_by_exact_id():
 
 def test_gateway_aliases_and_unknown_ids_stay_unpriced():
     pricing = gateway_catalog()
-    for model in ("radius/balanced", "radius/recursive/flint", "unknown/kimi-k3.9"):
+    for model in (
+        "radius/balanced",
+        "radius/recursive/flint",
+        "unknown/kimi-k3.9",
+        "anthropic/kimi-k3",  # Explicit channels cannot borrow another provider's rate.
+    ):
         result = pricing.estimate(event(provider="pi", model=model))
         assert result["reason"] == "model_not_priced", model
-    # Known catalog prefixes never fall back to another channel.
-    result = pricing.estimate(event(provider="pi", model="anthropic/kimi-k3"))
-    assert result["reason"] == "model_not_priced"
 
 
 def test_missing_model_and_missing_rates_are_unknown_but_explicit_zero_is_valid():
@@ -177,18 +130,10 @@ def test_missing_model_and_missing_rates_are_unknown_but_explicit_zero_is_valid(
     assert pricing.estimate(event(cache_read_tokens=0, cache_write_tokens=0))["amount"] == 0
 
 
-@pytest.mark.parametrize("price", [-1, float("nan"), float("inf"), True])
-def test_invalid_prices_are_never_charged(price):
-    result = catalog({"input": price, "output": 10}).estimate(event())
+@pytest.mark.parametrize("invalid_rate", [-1, float("nan"), float("inf"), True])
+def test_invalid_prices_are_never_charged(invalid_rate):
+    result = catalog({"input": invalid_rate, "output": 10}).estimate(event())
     assert result["amount"] is None
-
-
-def test_partial_costs_report_coverage_and_are_not_labeled_as_complete():
-    result = report_cost([event(), event(model="missing")], catalog())
-    assert result["amount"] is None
-    assert result["known_amount"] == "1.970000"
-    assert result["priced_events"] == 1
-    assert result["unpriced_reasons"] == {"model_not_priced": 1}
 
 
 def test_unpriced_details_group_by_agent_original_model_and_reason():
@@ -328,67 +273,10 @@ def test_malformed_cached_catalog_is_unavailable_offline(paths, models):
     assert load_pricing(paths.cache, offline=True).status == "unavailable"
 
 
-def gemini_catalog():
-    pro_cost = {
-        "input": 1.25,
-        "output": 10,
-        "cache_read": 0.125,
-        "tiers": [
-            {
-                "input": 2.5,
-                "output": 15,
-                "cache_read": 0.25,
-                "tier": {"type": "context", "size": 200000},
-            }
-        ],
-    }
-    flash_cost = {"input": 0.3, "output": 2.5, "cache_read": 0.03}
-    return Pricing(
-        {
-            "google": {
-                "gemini-2.5-pro": {"cost": pro_cost},
-                "gemini-2.5-flash": {"cost": flash_cost},
-            },
-            "google-vertex": {
-                "gemini-2.5-pro": {"cost": pro_cost},
-            },
-            "openrouter": {
-                "google/gemini-2.5-pro": {"cost": {"input": 1.5, "output": 12, "cache_read": 0.15}},
-            },
-            "vercel": {
-                "google/gemini-2.5-flash": {
-                    "cost": {"input": 0.4, "output": 3, "cache_read": 0.04}
-                },
-            },
-            "deepseek": {
-                "deepseek-chat": {
-                    "cost": {"input": 0.27, "output": 1.1, "cache_read": 0.07, "cache_write": 0.27}
-                }
-            },
-            "mistral": {
-                "codestral-latest": {"cost": {"input": 0.3, "output": 0.9, "cache_read": 0.03}}
-            },
-            "alibaba": {"qwen3-coder-plus": {"cost": {"input": 1, "output": 5, "cache_read": 0.1}}},
-            "google-vertex-anthropic": {
-                "claude-sonnet-4-5@20250929": {
-                    "cost": {"input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75}
-                }
-            },
-            "amazon-bedrock": {
-                "us.anthropic.claude-opus-4-1-20250805-v1:0": {
-                    "cost": {"input": 15, "output": 75, "cache_read": 1.5, "cache_write": 18.75}
-                }
-            },
-        },
-        "live",
-        "2026-10-05T00:00:00+00:00",
-    )
-
-
-def test_gemini_implicit_cache_thinking_and_200k_tiers_across_all_four_harnesses():
-    pricing = gemini_catalog()
-    # 100k input (40k cached read, 0 write), 20k output (including 8k thinking tokens) <= 200k tier
-    base_row = event(
+def gemini_request():
+    return event(
+        provider="pi",
+        model="google/gemini-2.5-pro",
         input_tokens=100_000,
         request_input_tokens=100_000,
         cache_read_tokens=40_000,
@@ -396,6 +284,11 @@ def test_gemini_implicit_cache_thinking_and_200k_tiers_across_all_four_harnesses
         output_tokens=20_000,
         reasoning_tokens=8_000,
     )
+
+
+def test_gemini_implicit_cache_and_thinking_across_channels():
+    pricing = gemini_catalog()
+    base_row = gemini_request()
     # 60k * 1.25/M ($0.075) + 40k * 0.125/M ($0.005) + 20k * 10/M ($0.20) = $0.28
     for agent, model, expected_channel in (
         ("pi", "google/gemini-2.5-pro", "google"),
@@ -409,17 +302,6 @@ def test_gemini_implicit_cache_thinking_and_200k_tiers_across_all_four_harnesses
         est = pricing.estimate(base_row | {"provider": agent, "model": model})
         assert est["pricing_provider"] == expected_channel, (agent, model)
         assert est["amount"] == Decimal("0.28"), (agent, model)
-
-    # > 200k single-request context triggers the 200k tier:
-    # 200k fresh * 2.5/M ($0.50) + 100k read * 0.25/M ($0.025) + 20k out * 15/M ($0.30) = $0.825
-    high_tier = base_row | {
-        "provider": "pi",
-        "model": "google/gemini-2.5-pro",
-        "input_tokens": 300_000,
-        "request_input_tokens": 300_000,
-        "cache_read_tokens": 100_000,
-    }
-    assert pricing.estimate(high_tier)["amount"] == Decimal("0.825")
 
     # OpenRouter and Vercel AI Gateway use their own catalog entries, not direct Google rates.
     or_est = pricing.estimate(
@@ -440,15 +322,7 @@ def test_gemini_implicit_cache_thinking_and_200k_tiers_across_all_four_harnesses
 def test_models_without_cache_write_rate_handle_omitted_cache_write_honestly():
     pricing = gemini_catalog()
     # Models with no separate cache_write rate bill all non-read input at the input rate.
-    omitted_write = event(
-        provider="codex",
-        model="google/gemini-2.5-flash",
-        input_tokens=1_000_000,
-        request_input_tokens=1_000_000,
-        cache_read_tokens=600_000,
-        cache_write_tokens=None,
-        output_tokens=100_000,
-    )
+    omitted_write = event(model="google/gemini-2.5-flash", cache_write_tokens=None)
     est = pricing.estimate(omitted_write)
     # 400k * 0.3/M ($0.12) + 600k * 0.03/M ($0.018) + 100k * 2.5/M ($0.25) = $0.388
     assert est["amount"] == Decimal("0.388")
@@ -463,33 +337,16 @@ def test_models_without_cache_write_rate_handle_omitted_cache_write_honestly():
     assert pricing.estimate(with_write_rate)["reason"] == "unknown_cache_usage"
 
     # A >200k tier missing cache_write when base cost defines cache_write must stay unknown.
-    tiered_incomplete = Pricing(
-        {
-            "openai": {
-                "tiered-model": {
-                    "cost": {
-                        "input": 3,
-                        "output": 15,
-                        "cache_read": 0.3,
-                        "cache_write": 3.75,
-                        "tiers": [
-                            {
-                                "input": 6,
-                                "output": 22.5,
-                                "cache_read": 0.6,
-                                "tier": {"type": "context", "size": 200_000},
-                            }
-                        ],
-                    }
-                }
-            }
-        },
-        "live",
-        "2026-10-05T00:00:00+00:00",
+    tier = {
+        "input": 6,
+        "output": 22.5,
+        "cache_read": 0.6,
+        "tier": {"type": "context", "size": 200_000},
+    }
+    tiered_incomplete = catalog(
+        {"input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75, "tiers": [tier]}
     )
     high_tier_unknown_write = event(
-        provider="codex",
-        model="tiered-model",
         input_tokens=300_000,
         request_input_tokens=300_000,
         cache_read_tokens=100_000,
@@ -505,36 +362,18 @@ def test_models_without_cache_write_rate_handle_omitted_cache_write_honestly():
 
 def test_two_level_gateways_first_party_keys_and_non_anthropic_claude_proxies():
     pricing = gemini_catalog()
-    assert (
-        pricing.estimate(
-            event(
-                provider="pi",
-                model="custom-proxy/google/gemini-2.5-flash",
-                cache_write_tokens=0,
-            )
-        )["pricing_provider"]
-        == "google"
-    )
-    assert (
-        pricing.estimate(
-            event(provider="omp", model="custom-proxy/codestral-latest", cache_write_tokens=0)
-        )["pricing_provider"]
-        == "mistral"
-    )
-    assert (
-        pricing.estimate(
-            event(provider="pi", model="custom-proxy/qwen3-coder-plus", cache_write_tokens=0)
-        )["pricing_provider"]
-        == "alibaba"
-    )
+    for agent, model, channel in (
+        ("pi", "custom-proxy/google/gemini-2.5-flash", "google"),
+        ("omp", "custom-proxy/codestral-latest", "mistral"),
+        ("pi", "custom-proxy/qwen3-coder-plus", "alibaba"),
+    ):
+        result = pricing.estimate(event(provider=agent, model=model, cache_write_tokens=0))
+        assert result["pricing_provider"] == channel, model
 
-    # Explicit known sub-prefixes never fall back across channels.
-    assert (
-        pricing.estimate(
-            event(provider="pi", model="custom-proxy/google/deepseek-chat", cache_write_tokens=0)
-        )["reason"]
-        == "model_not_priced"
+    wrong_channel = event(
+        provider="pi", model="custom-proxy/google/deepseek-chat", cache_write_tokens=0
     )
+    assert pricing.estimate(wrong_channel)["reason"] == "model_not_priced"
 
     # Non-Anthropic model proxied through Claude Code uses catalog cache_write without 5m/1h TTLs.
     proxied_claude = event(
@@ -567,42 +406,30 @@ def test_antigravity_effort_suffixes_prefer_exact_then_priced_base_without_affec
     pricing = Pricing(
         {
             "google": {
-                "gemini-3.8-flash": {"cost": {"input": 0.3, "output": 2.5, "cache_read": 0.03}},
-                "gemini-3.8-flash-xhigh": {
-                    "cost": {"input": 0.6, "output": 5.0, "cache_read": 0.06}
-                },
-                "gemini-3.5-flash": {"cost": {"input": 0.2, "output": 1.5, "cache_read": 0.02}},
+                "gemini-3.8-flash": price(0.3, 2.5, 0.03),
+                "gemini-3.8-flash-xhigh": price(0.6, 5.0, 0.06),
+                "gemini-3.5-flash": price(0.2, 1.5, 0.02),
             },
-            "anthropic": {
-                "claude-sonnet-4-6": {
-                    "cost": {"input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75}
-                }
-            },
+            "anthropic": {"claude-sonnet-4-6": price(3, 15, 0.3, cache_write=3.75)},
             "openai": {
-                "gpt-5.1-codex": {"cost": {"input": 1.25, "output": 10, "cache_read": 0.125}},
-                "o3-mini": {"cost": {"input": 1.1, "output": 4.4, "cache_read": 0.55}},
+                "gpt-5.1-codex": price(1.25, 10, 0.125),
+                "o3-mini": price(1.1, 4.4, 0.55),
             },
         },
         "live",
         "2026-10-05T00:00:00+00:00",
     )
     sample = event(
-        provider="antigravity",
-        input_tokens=1_000_000,
-        request_input_tokens=1_000_000,
-        cache_read_tokens=0,
-        cache_write_tokens=0,
-        output_tokens=100_000,
-        reasoning_tokens=20_000,
+        provider="antigravity", cache_read_tokens=0, cache_write_tokens=0, reasoning_tokens=20_000
     )
 
-    # 1. Exact suffixed entry takes precedence over base rates.
+    # Exact suffixed entry takes precedence over base rates.
     exact = pricing.estimate(sample | {"model": "gemini-3.8-flash-xhigh"})
     assert exact["pricing_provider"] == "google"
     assert exact["model"] == "gemini-3.8-flash-xhigh"
     assert exact["amount"] == Decimal("1.1")
 
-    # 2. Absent suffixed variant on Antigravity falls back when stripped base is priced.
+    # Absent suffixed variant on Antigravity falls back when stripped base is priced.
     for suffix in ("high", "medium", "low", "thinking", "max"):
         fallback = pricing.estimate(sample | {"model": f"gemini-3.8-flash-{suffix}"})
         assert fallback["pricing_provider"] == "google"
@@ -634,14 +461,14 @@ def test_antigravity_effort_suffixes_prefer_exact_then_priced_base_without_affec
         "cache_read": 0.03,
     }
 
-    # 3. Unpriced base stays unpriced and retains the original suffixed model in diagnostics.
+    # Unpriced base stays unpriced and retains the original suffixed model in diagnostics.
     assert pricing.estimate(sample | {"model": "gemini-4-carbon-medium"}) == {
         "amount": None,
         "reason": "model_not_priced",
         "model": "gemini-4-carbon-medium",
     }
 
-    # 4. Non-Antigravity providers keep suffixed IDs exact and never strip -max / -high / -thinking.
+    # Non-Antigravity providers keep suffixed IDs exact and never strip -max / -high / -thinking.
     for other_agent, other_model in (
         ("codex", "gpt-5.1-codex-max"),
         ("codex", "o3-mini-high"),
@@ -669,11 +496,7 @@ def test_antigravity_suffix_fallback_handles_empty_cost_zero_rates_and_channel_b
                 "gemini-2.5-pro-medium": {"cost": {}},
                 "gemini-vertex-only-high": {"cost": {}},
             },
-            "anthropic": {
-                "claude-sonnet-4-6": {
-                    "cost": {"input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75}
-                }
-            },
+            "anthropic": {"claude-sonnet-4-6": price(3, 15, 0.3, cache_write=3.75)},
             "google-vertex-anthropic": {
                 "claude-sonnet-4-6-max": {"cost": {}},
             },
@@ -682,13 +505,7 @@ def test_antigravity_suffix_fallback_handles_empty_cost_zero_rates_and_channel_b
         "2026-10-05T00:00:00+00:00",
     )
     sample = event(
-        provider="antigravity",
-        input_tokens=1_000_000,
-        request_input_tokens=1_000_000,
-        cache_read_tokens=0,
-        cache_write_tokens=0,
-        output_tokens=100_000,
-        reasoning_tokens=0,
+        provider="antigravity", cache_read_tokens=0, cache_write_tokens=0, reasoning_tokens=0
     )
 
     # Empty cost: {} falls back to the same channel's priced base model.
@@ -722,22 +539,13 @@ def test_antigravity_suffix_fallback_handles_empty_cost_zero_rates_and_channel_b
 def test_compiled_pricing_cache_reuses_catalog_lookup_across_tiers_and_errors(monkeypatch):
     pricing = gemini_catalog()
     calls = []
-    real_resolve = __import__("agent_usage.pricing", fromlist=["resolve_catalog"]).resolve_catalog
 
     def counting_resolve(provider, model, models):
         calls.append((provider, model))
-        return real_resolve(provider, model, models)
+        return resolve_catalog(provider, model, models)
 
     monkeypatch.setattr("agent_usage.pricing.resolve_catalog", counting_resolve)
-    small = event(
-        provider="pi",
-        model="google/gemini-2.5-pro",
-        input_tokens=100_000,
-        request_input_tokens=100_000,
-        cache_read_tokens=40_000,
-        cache_write_tokens=0,
-        output_tokens=20_000,
-    )
+    small = gemini_request()
     large = small | {
         "input_tokens": 300_000,
         "request_input_tokens": 300_000,

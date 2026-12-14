@@ -53,6 +53,13 @@ def paths(tmp_path):
     return roots
 
 
+def options(paths):
+    args = []
+    for provider in ("codex", "claude", "antigravity", "pi", "omp"):
+        args.extend([f"--{provider}-home", str(getattr(paths, provider))])
+    return [*args, "--cache-dir", str(paths.cache), "--timezone", "UTC"]
+
+
 def write_rows(path, rows):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8", newline="\n")
@@ -93,7 +100,9 @@ def codex_usage(input_tokens, output_tokens, stamp="2026-10-01T00:01:00Z", **ext
     }
 
 
-def claude_usage(message="msg-a", stamp="2026-10-01T00:01:00Z", output=10, **usage):
+def claude_usage(
+    message="msg-a", stamp="2026-10-01T00:01:00Z", output=10, *, model="example-model", **usage
+):
     return {
         "type": "assistant",
         "sessionId": "claude-session",
@@ -102,7 +111,7 @@ def claude_usage(message="msg-a", stamp="2026-10-01T00:01:00Z", output=10, **usa
         "cwd": "/example",
         "message": {
             "id": message,
-            "model": "example-model",
+            "model": model,
             "content": [{"type": "text", "text": "PRIVATE-CONVERSATION-SENTINEL"}],
             "usage": {
                 "input_tokens": 2,
@@ -128,15 +137,22 @@ def agent_session(session="agent-session", cwd="/example"):
     }
 
 
-def agent_usage(response="resp-a", stamp="2026-10-01T00:01:00Z", **usage):
+def agent_usage(
+    response="resp-a",
+    stamp="2026-10-01T00:01:00Z",
+    *,
+    provider="example-upstream",
+    model="example-model",
+    **usage,
+):
     return {
         "type": "message",
         "id": f"row-{response}",
         "timestamp": stamp,
         "message": {
             "role": "assistant",
-            "provider": "example-upstream",
-            "model": "example-model",
+            "provider": provider,
+            "model": model,
             "responseId": response,
             "content": [{"type": "text", "text": "PRIVATE-CONVERSATION-SENTINEL"}],
             "usage": {

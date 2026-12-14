@@ -7,6 +7,7 @@ import time
 import urllib.error
 from importlib.metadata import version
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -177,39 +178,38 @@ def test_rpc_timeout_and_errors_are_bounded_and_sanitized():
     assert "private-response" not in str(error.value)
 
 
-@pytest.mark.parametrize("account_type", ["apiKey", "gcp", "amazonBedrock"])
-def test_codex_rpc_non_subscription_modes_report_clean_unavailable(
-    paths, monkeypatch, account_type
-):
-    called_methods = []
+@pytest.fixture
+def codex_rpc(monkeypatch):
+    """Each test supplies one reply or failure per expected RPC method."""
+    replies = {"initialize": {}}
+    rpc = Mock(spec=CodexRPC)
 
-    class FakeRPC:
-        def __init__(self, home, timeout):
-            pass
-
-        def call(self, method, params=None):
-            called_methods.append(method)
-            if method == "initialize":
-                assert params["clientInfo"]["version"] == version("agent-usage")
-                return {}
-            if method == "account/read":
-                return {"account": {"type": account_type}, "requiresOpenaiAuth": True}
+    def call(method, params=None):
+        if method == "initialize":
+            assert params["clientInfo"]["version"] == version("agent-usage")
+        if method not in replies:
             pytest.fail(f"Unexpected RPC call: {method}")
+        reply = replies.pop(method)
+        if isinstance(reply, ProbeError):
+            raise reply
+        return reply
 
-        def send(self, message):
-            pass
+    rpc.call.side_effect = call
+    monkeypatch.setattr("agent_usage.providers.CodexRPC", lambda home, timeout: rpc)
+    yield replies
+    rpc.close.assert_called_once_with()
+    assert not replies, f"Missing RPC calls: {list(replies)}"
 
-        def close(self):
-            pass
 
-    monkeypatch.setattr("agent_usage.providers.CodexRPC", FakeRPC)
+@pytest.mark.parametrize("account_type", ["apiKey", "gcp", "amazonBedrock"])
+def test_codex_rpc_non_subscription_modes_report_clean_unavailable(paths, codex_rpc, account_type):
+    codex_rpc["account/read"] = {"account": {"type": account_type}, "requiresOpenaiAuth": True}
     report = fetch_codex(LocalAuth("codex", paths.codex))
     assert report.status == "unavailable"
     assert report.auth_mode == account_type
     assert report.error is None
     assert report.windows == []
     assert any("subscription allowances do not apply" in w for w in report.warnings)
-    assert "account/rateLimits/read" not in called_methods
 
 
 @pytest.mark.parametrize(
@@ -221,31 +221,13 @@ def test_codex_rpc_non_subscription_modes_report_clean_unavailable(
     ],
 )
 def test_codex_rpc_custom_provider_without_openai_auth(
-    paths, monkeypatch, provider_type, expected_mode
+    paths, codex_rpc, provider_type, expected_mode
 ):
-    class FakeRPC:
-        def __init__(self, home, timeout):
-            pass
-
-        def call(self, method, params=None):
-            if method == "initialize":
-                return {}
-            if method == "account/read":
-                return {"account": None, "requiresOpenaiAuth": False}
-            if method == "modelProvider/list":
-                return {
-                    "defaultProviderId": "custom",
-                    "data": [{"id": "custom", "settings": {"type": provider_type}}],
-                }
-            pytest.fail(f"Unexpected RPC call: {method}")
-
-        def send(self, message):
-            pass
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr("agent_usage.providers.CodexRPC", FakeRPC)
+    codex_rpc["account/read"] = {"account": None, "requiresOpenaiAuth": False}
+    codex_rpc["modelProvider/list"] = {
+        "defaultProviderId": "custom",
+        "data": [{"id": "custom", "settings": {"type": provider_type}}],
+    }
     report = fetch_codex(LocalAuth("codex", paths.codex))
     assert report.status == "unavailable"
     assert report.auth_mode == expected_mode
@@ -269,32 +251,15 @@ def test_codex_env_api_key_and_missing_cli_fallback(paths, monkeypatch):
 
 @pytest.mark.parametrize("failing_method", ["initialize", "account/read"])
 def test_codex_handshake_failure_falls_back_to_local_auth_and_closes_rpc(
-    paths, monkeypatch, failing_method
+    paths, codex_rpc, failing_method
 ):
-    closed = []
     key_field = "OPENAI" + "_API_KEY"
     (paths.codex / "auth.json").write_text(
         json.dumps({key_field: "test-auth-file-sentinel"}), encoding="utf-8"
     )
 
-    class FailingHandshakeRPC:
-        def __init__(self, home, timeout):
-            pass
-
-        def call(self, method, params=None):
-            if method == failing_method:
-                raise ProbeError("Codex app-server exited before responding.")
-            return {}
-
-        def send(self, message):
-            pass
-
-        def close(self):
-            closed.append(True)
-
-    monkeypatch.setattr("agent_usage.providers.CodexRPC", FailingHandshakeRPC)
+    codex_rpc[failing_method] = ProbeError("Codex app-server exited before responding.")
     report = fetch_codex(LocalAuth("codex", paths.codex))
-    assert closed == [True]
     assert report.status == "unavailable"
     assert report.auth_mode == "apiKey"
     assert report.source == "codex-auth-file"
@@ -304,9 +269,8 @@ def test_codex_handshake_failure_falls_back_to_local_auth_and_closes_rpc(
 
 @pytest.mark.parametrize("has_chatgpt_auth_file", [False, True])
 def test_codex_handshake_failure_preserves_error_without_non_subscription_auth(
-    paths, monkeypatch, has_chatgpt_auth_file
+    paths, monkeypatch, codex_rpc, has_chatgpt_auth_file
 ):
-    closed = []
     if has_chatgpt_auth_file:
         token_field = "access" + "_token"
         (paths.codex / "auth.json").write_text(
@@ -315,54 +279,19 @@ def test_codex_handshake_failure_preserves_error_without_non_subscription_auth(
         # An ambient env key does not mask an app-server failure for a ChatGPT auth.json account.
         monkeypatch.setenv("OPENAI_API_KEY", "test-openai-env-sentinel")
 
-    class FailingHandshakeRPC:
-        def __init__(self, home, timeout):
-            pass
-
-        def call(self, method, params=None):
-            raise ProbeError("Codex initialize failed (RPC -32601). Check login and CLI version.")
-
-        def send(self, message):
-            pass
-
-        def close(self):
-            closed.append(True)
-
-    monkeypatch.setattr("agent_usage.providers.CodexRPC", FailingHandshakeRPC)
+    codex_rpc["initialize"] = ProbeError("Codex initialize failed (RPC -32601).")
     with pytest.raises(ProbeError, match="Codex initialize failed"):
         fetch_codex(LocalAuth("codex", paths.codex))
-    assert closed == [True]
 
 
 def test_codex_rate_limits_failure_after_chatgpt_auth_never_falls_back_to_api_key(
-    paths, monkeypatch
+    paths, monkeypatch, codex_rpc
 ):
-    closed = []
     monkeypatch.setenv("OPENAI_API_KEY", "test-openai-env-sentinel")
-
-    class FailingRateLimitsRPC:
-        def __init__(self, home, timeout):
-            pass
-
-        def call(self, method, params=None):
-            if method == "initialize":
-                return {}
-            if method == "account/read":
-                return {"account": {"type": "chatgpt", "planType": "pro"}}
-            if method == "account/rateLimits/read":
-                raise ProbeError("Codex account/rateLimits/read timed out.")
-            pytest.fail(f"Unexpected RPC call: {method}")
-
-        def send(self, message):
-            pass
-
-        def close(self):
-            closed.append(True)
-
-    monkeypatch.setattr("agent_usage.providers.CodexRPC", FailingRateLimitsRPC)
+    codex_rpc["account/read"] = {"account": {"type": "chatgpt", "planType": "pro"}}
+    codex_rpc["account/rateLimits/read"] = ProbeError("Codex account/rateLimits/read timed out.")
     with pytest.raises(ProbeError, match="rateLimits/read timed out"):
         fetch_codex(LocalAuth("codex", paths.codex))
-    assert closed == [True]
 
 
 def test_codex_config_toml_inspection_never_leaks_keys(paths):
@@ -443,120 +372,52 @@ def test_claude_non_subscription_modes_skip_network_and_redact_secrets(
         assert secret not in serialized
 
 
-def _agy_usage_envelope(**overrides):
-    """Redacted structure captured from `agy --print /usage --output-format json` (v1.5.14)."""
+def _agy_envelope(name, data, **overrides):
     return {
-        "conversation_id": "",
         "status": "SUCCESS",
-        "response": (
-            "Gemini Models\tWeekly Limit Remaining\t100%\t2026-10-08T00:00:00Z\n"
-            "Gemini Models\tFive Hour Limit Remaining\t76%\t2026-10-01T05:00:00Z\n"
-            "Claude and GPT models\tWeekly Limit Remaining\t88%\t2026-10-08T00:00:00Z\n"
-            "Claude and GPT models\tFive Hour Limit Remaining\t50%\t2026-10-01T05:00:00Z\n"
-        ),
-        "duration_seconds": 0,
         "num_turns": 0,
-        "usage": {
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "thinking_tokens": 0,
-            "cache_read_tokens": 0,
-            "total_tokens": 0,
-        },
-        "command": {
-            "name": "usage",
-            "data": {
-                "description": "Within each group, models share a weekly limit and a 5-hour limit.",
-                "groups": [
-                    {
-                        "name": "Gemini Models",
-                        "description": (
-                            "Models within this group: Gemini 4 Carbon, Gemini 3.8 Flash"
-                        ),
-                        "buckets": [
-                            {
-                                "id": "gemini-weekly",
-                                "name": "Weekly Limit Remaining",
-                                "description": "Weekly refresh.",
-                                "window": "weekly",
-                                "remaining_fraction": 1.0,
-                                "reset_time": "2026-10-08T00:00:00Z",
-                            },
-                            {
-                                "id": "gemini-5h",
-                                "name": "Five Hour Limit Remaining",
-                                "description": "5-hour refresh.",
-                                "window": "5h",
-                                "remaining_fraction": 0.755,
-                                "reset_time": "2026-10-01T05:00:00Z",
-                            },
-                        ],
-                    },
-                    {
-                        "name": "Claude and GPT models",
-                        "description": "Models within this group: Claude Opus 5.5, GPT-OSS 120B",
-                        "buckets": [
-                            {
-                                "id": "3p-weekly",
-                                "name": "Weekly Limit Remaining",
-                                "description": "Weekly refresh.",
-                                "window": "weekly",
-                                "remaining_fraction": 0.875,
-                                "reset_time": "2026-10-08T00:00:00Z",
-                            },
-                            {
-                                "id": "3p-5h",
-                                "name": "Five Hour Limit Remaining",
-                                "description": "5-hour refresh.",
-                                "window": "5h",
-                                "remaining_fraction": 0.5,
-                                "reset_time": "2026-10-01T05:00:00Z",
-                            },
-                            {
-                                "id": "future-bucket",
-                                "name": "Unrecognized",
-                                "window": "5h",
-                                "remaining_fraction": 0.1,
-                                "reset_time": "unsupported timestamp",
-                            },
-                        ],
-                    },
-                ],
-            },
-        },
+        "usage": {"total_tokens": 0},
+        "command": {"name": name, "data": data},
         **overrides,
     }
 
 
-def _agy_credits_envelope(remaining=250):
-    """Redacted structure captured from `agy --print /credits --output-format json` (v1.5.14)."""
-    return {
-        "conversation_id": "",
-        "status": "SUCCESS",
-        "response": f"Remaining credits\t{remaining}\nUpgrade\thttps://antigravity.google/g1-upgrade\n",
-        "duration_seconds": 0,
-        "num_turns": 0,
-        "usage": {
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "thinking_tokens": 0,
-            "cache_read_tokens": 0,
-            "total_tokens": 0,
+def _agy_usage_envelope(**overrides):
+    def bucket(bucket_id, window, remaining, reset):
+        return {
+            "id": bucket_id,
+            "name": "Weekly Limit Remaining" if window == "weekly" else "Five Hour Limit Remaining",
+            "window": window,
+            "remaining_fraction": remaining,
+            "reset_time": reset,
+        }
+
+    weekly = "2026-10-08T00:00:00Z"
+    five_hour = "2026-10-01T05:00:00Z"
+    groups = [
+        {
+            "name": "Gemini Models",
+            "buckets": [
+                bucket("gemini-weekly", "weekly", 1.0, weekly),
+                bucket("gemini-5h", "5h", 0.755, five_hour),
+            ],
         },
-        "command": {
-            "name": "credits",
-            "data": {
-                "remaining_credits": remaining,
-                "upgrade_uri": "https://antigravity.google/g1-upgrade",
-            },
+        {
+            "name": "Claude and GPT models",
+            "buckets": [
+                bucket("3p-weekly", "weekly", 0.875, weekly),
+                bucket("3p-5h", "5h", 0.5, five_hour),
+                bucket("future-bucket", "5h", 0.1, "unsupported timestamp"),
+            ],
         },
-    }
+    ]
+    return _agy_envelope("usage", {"groups": groups}, **overrides)
 
 
 def test_antigravity_normalizes_recognized_windows_credits_and_filters_unknown_buckets():
     report = normalize_antigravity(
         _agy_usage_envelope()["command"]["data"],
-        _agy_credits_envelope(250)["command"]["data"],
+        {"remaining_credits": 250},
     )
     assert report.provider == "antigravity"
     assert report.plan is None
@@ -719,7 +580,8 @@ def test_antigravity_queries_usage_and_credits_concurrently_with_full_timeout(pa
         barrier.wait()
         if "/usage" in cmd:
             return subprocess.CompletedProcess(cmd, 0, json.dumps(_agy_usage_envelope()), "")
-        return subprocess.CompletedProcess(cmd, 0, json.dumps(_agy_credits_envelope(125)), "")
+        credits = _agy_envelope("credits", {"remaining_credits": 125})
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(credits), "")
 
     monkeypatch.setattr("agent_usage.providers.subprocess.run", concurrent_run)
     report = fetch_antigravity(LocalAuth("antigravity", paths.antigravity), timeout=7.5)

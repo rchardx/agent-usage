@@ -6,10 +6,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from conftest import agent_session, agent_usage, claude_usage, write_rows
+from conftest import agent_session, agent_usage, claude_usage, options, write_rows
 from jsonschema import Draft202012Validator, FormatChecker
 from jsonschema.exceptions import ValidationError
-from test_cli import options
 from typer.testing import CliRunner
 
 from agent_usage.cli import app
