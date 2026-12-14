@@ -119,7 +119,7 @@ def test_claude_complementary_cache_updates_survive_append_and_rebuild(
     with Index(paths.cache) as index:
         start = datetime(2026, 10, 1, tzinfo=ZoneInfo("UTC"))
         for end in (None, datetime(2026, 10, 2, tzinfo=ZoneInfo("UTC"))):
-            selected, stats = index.coverage_events(paths, ["claude"], start, end)
+            selected, stats = index.query(paths, ["claude"], start, end)
             assert selected == [merged]
             assert stats["indexed_events"] == 1
             assert stats["earliest_record"] == stats["latest_record"] == merged["timestamp"]
@@ -1082,7 +1082,7 @@ def test_unreadable_jsonl_after_initial_sync_reports_issue_and_preserves_events(
             first_file.chmod(0o644)
 
 
-def test_coverage_events_filters_in_sqlite_with_exact_cross_file_dedup_and_microseconds(paths):
+def test_query_filters_in_sqlite_with_exact_cross_file_dedup_and_microseconds(paths):
     # Event 1: earlier copy before period, later copy inside -> MIN(timestamp) < start (excluded).
     early_copy = claude_usage("msg-straddle-start", stamp="2026-10-01T14:59:59.999999Z", output=10)
     late_copy = claude_usage("msg-straddle-start", stamp="2026-10-01T15:00:05Z", output=25)
@@ -1107,14 +1107,12 @@ def test_coverage_events_filters_in_sqlite_with_exact_cross_file_dedup_and_micro
     start = datetime(2026, 10, 2, 0, 0, tzinfo=zone)
     end = datetime(2026, 10, 3, 0, 0, tzinfo=zone)
     with Index(paths.cache) as index:
-        index.sync(paths, ["claude"])
-        selected, stats = index.coverage_events(paths, ["claude"], start, end)
+        selected, coverage = index.query(paths, ["claude"], start, end)
 
-    assert stats == {
-        "indexed_events": 5,
-        "earliest_record": "2026-10-01T14:59:59.999999+00:00",
-        "latest_record": "2026-10-02T15:00:00+00:00",
-    }
+    assert coverage["files_updated"] == 2
+    assert coverage["indexed_events"] == 5
+    assert coverage["earliest_record"] == "2026-10-01T14:59:59.999999+00:00"
+    assert coverage["latest_record"] == "2026-10-02T15:00:00+00:00"
     by_out = {row["output_tokens"]: row["timestamp"] for row in selected}
     assert by_out == {
         15: "2026-10-01T15:00:00+00:00",
@@ -1123,7 +1121,7 @@ def test_coverage_events_filters_in_sqlite_with_exact_cross_file_dedup_and_micro
     }
 
 
-def test_single_provider_coverage_events_scopes_candidates_to_selected_provider(paths):
+def test_query_scopes_candidates_to_selected_provider(paths):
     write_rows(
         paths.claude / "projects/heavy.jsonl",
         [claude_usage(f"msg-{i}", stamp="2026-10-02T01:00:00Z") for i in range(50)],
@@ -1137,14 +1135,11 @@ def test_single_provider_coverage_events_scopes_candidates_to_selected_provider(
     end = datetime(2026, 10, 3, 0, 0, tzinfo=zone)
     with Index(paths.cache) as index:
         index.sync(paths, ["claude", "pi"])
-        selected, stats = index.coverage_events(paths, ["pi"], start, end)
-        plan = index.db.execute(
-            "EXPLAIN QUERY PLAN "
-            "SELECT DISTINCT e0.provider, e0.event_id "
-            "FROM events e0 JOIN active_files USING(path) "
-            "WHERE e0.provider IN ('pi') AND e0.timestamp >= ? AND e0.timestamp < ?",
-            ("2026-10-02T00:00:00+00:00", "2026-10-03T00:00:00+00:00"),
-        ).fetchall()
+        statements = []
+        index.db.set_trace_callback(statements.append)
+        selected, stats = index.query(paths, ["pi"], start, end)
+        sql = next(sql for sql in statements if sql.startswith("WITH candidates"))
+        plan = index.db.execute("EXPLAIN QUERY PLAN " + sql).fetchall()
     assert stats["indexed_events"] == 1
     assert len(selected) == 1
     assert selected[0]["provider"] == "pi"
