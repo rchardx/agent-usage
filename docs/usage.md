@@ -80,8 +80,16 @@ rules and offline validation. Export it with `agent-usage schema`.
 
 ### Recovering the usage index
 
-If the usage index is damaged, incompatible, or stale after manually editing logs,
-explicitly rebuild it from the currently configured source directories:
+When the SQLite table or index definitions change, the next token report or
+`doctor` run automatically rebuilds the usage index from the selected logs.
+A command scoped to one provider reads only that provider's logs. Other providers
+are indexed the next time you select them. The first scan can take longer than
+an incremental update. Matching definitions keep existing checkpoints. If the
+remaining tables lack recognizable checkpoint or usage columns, the command
+refuses to replace the database. Choose a fresh `--cache-dir` instead.
+
+If the usage index is damaged or stale after manually editing logs, explicitly
+rebuild it from the currently configured source directories:
 
 ```bash
 agent-usage doctor --rebuild-index
@@ -89,15 +97,16 @@ agent-usage --cache-dir /path/to/cache doctor --rebuild-index --json
 ```
 
 Repeat any `--codex-home`, `--claude-home`, `--antigravity-home`, `--pi-home` and `--omp-home` overrides
-used for your reports. Rebuilding requires `--provider all` (the default): it
-replaces the shared index, not just a single provider's rows. It cannot recover
+used for your reports. An explicit rebuild requires `--provider all` (the default)
+and replaces the shared index. It cannot recover
 missing/deleted logs, and an empty set of source directories produces an empty
 index. Verify your configured paths before rebuilding.
 
-The rebuild reads local logs without querying accounts or prices. As with normal
-`doctor`, installed agent executables may be probed with `--version`. It stages a
-new index privately in the same cache directory, checks it and atomically replaces
-only `index.sqlite3`. A failed scan, integrity check or replacement leaves the
+The explicit rebuild reads local logs without querying accounts or prices. As with
+normal `doctor`, installed agent executables may be probed with `--version`.
+Both rebuild paths stage a new index privately in the same cache directory,
+check it and atomically replace only `index.sqlite3`.
+A failed scan, integrity check or replacement leaves the
 previous index in place. Source logs, credentials, quota snapshots and cached
 prices are not modified. Unreadable discovered files abort the rebuild; malformed
 or unfinished log records retain the usual coverage warnings. Allow enough disk
@@ -112,9 +121,11 @@ directory; it is not used as the active index.
 
 Stop older agent-usage versions and external SQLite tools before rebuilding; they
 do not participate in this lock. SQLite `-wal`, `-shm` or `-journal` recovery files
-are never discarded by the rebuild. If they are present, close other processes
-and try a normal token query to let SQLite recover, or select a fresh writable
-`--cache-dir`. Rebuilds also refuse a symbolic-link index. Locking/atomic replacement
+are never discarded by the rebuild. Even normal reports refuse to open an index
+with `-wal` or `-shm` files because the main file may not reflect committed
+changes. Close other processes and let the tool that created the files finish
+recovery, or select a fresh writable `--cache-dir`. Rebuilds also refuse a
+symbolic-link index. Locking/atomic replacement
 assume a local filesystem with working OS locks, not an unsupported network share.
 
 Storage failures exit 1 with an actionable stderr message and no partial JSON.

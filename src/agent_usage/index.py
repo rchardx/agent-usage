@@ -5,7 +5,7 @@ import json
 import os
 import sqlite3
 from collections import Counter
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,7 +24,33 @@ from .parsers import (
 )
 from .paths import Paths
 
-SCHEMA_VERSION = 3
+SCHEMA = (
+    """CREATE TABLE files (
+        path TEXT PRIMARY KEY, provider TEXT NOT NULL, identity TEXT NOT NULL,
+        offset INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, anchor TEXT NOT NULL,
+        state TEXT NOT NULL, issues TEXT NOT NULL
+    )""",
+    """CREATE TABLE events (
+        path TEXT NOT NULL, provider TEXT NOT NULL, event_id TEXT NOT NULL,
+        session TEXT NOT NULL, timestamp TEXT NOT NULL, model TEXT NOT NULL,
+        project TEXT NOT NULL, input_tokens INTEGER NOT NULL,
+        output_tokens INTEGER NOT NULL,
+        cache_read_tokens INTEGER, cache_write_tokens INTEGER, reasoning_tokens INTEGER,
+        cache_write_5m_tokens INTEGER, cache_write_1h_tokens INTEGER,
+        request_input_tokens INTEGER, claude_fresh_input_tokens INTEGER,
+        PRIMARY KEY(path, provider, event_id)
+    )""",
+    "CREATE INDEX event_time ON events(timestamp)",
+    """CREATE INDEX event_identity
+        ON events(provider, event_id, path, timestamp)""",
+    """CREATE INDEX event_provider_time
+        ON events(provider, timestamp, event_id, path)""",
+)
+EXPECTED_SCHEMA = {" ".join(sql.split()) for sql in SCHEMA}
+RECOVERY_ERROR = (
+    "SQLite recovery files are present. Close other processes and retry with the "
+    "original tool version or choose a new --cache-dir. No index was replaced."
+)
 INDEX_METRICS = (*METRICS, "claude_fresh_input_tokens")
 # Empty Claude updates contribute counts, but only positive usage owns metadata.
 HAS_USAGE = "(input_tokens>0 OR output_tokens>0)"
@@ -42,6 +68,33 @@ def _utc_iso(value: datetime) -> tuple[str | None, int]:
         return None, (-1 if offset is not None and offset.total_seconds() > 0 else 1)
 
 
+def _has_wal_files(path: Path) -> bool:
+    return os.path.lexists(f"{path}-wal") or os.path.lexists(f"{path}-shm")
+
+
+def _read_schema(db: sqlite3.Connection) -> set[str]:
+    objects = db.execute(
+        "SELECT type, name, sql FROM sqlite_master "
+        "WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'"
+    ).fetchall()
+    # SQLite preserves the defining statements. Ignore whitespace changes.
+    actual = {" ".join(sql.split()) for _, _, sql in objects}
+    if actual and actual != EXPECTED_SCHEMA:
+        # Require recognizable checkpoint or usage columns in every surviving table.
+        signatures = {
+            "files": {"path", "provider", "anchor", "state"},
+            "events": {"path", "provider", "event_id", "input_tokens", "output_tokens"},
+        }
+        tables = {name for kind, name, _ in objects if kind == "table"}
+        if not tables or any(
+            name not in signatures
+            or not signatures[name] <= {row[1] for row in db.execute(f"PRAGMA table_info({name})")}
+            for name in tables
+        ):
+            raise CacheError("Unrecognized database in the usage cache. Choose a new --cache-dir.")
+    return actual
+
+
 class Index:
     def __init__(self, cache: Path):
         self._resources = ExitStack()
@@ -50,49 +103,34 @@ class Index:
             self.path = cache / "index.sqlite3"
             if self.path.is_symlink():
                 raise CacheError("Usage index is a symbolic link; choose a different --cache-dir.")
-            self.db = sqlite3.connect(self.path, timeout=1)
-            self._resources.callback(self.db.close)
-            if os.name != "nt":
-                self.path.chmod(0o600)
-            self._initialize()
+            # An immutable probe cannot see committed schema changes in a WAL.
+            if _has_wal_files(self.path):
+                raise CacheError(RECOVERY_ERROR)
+            if os.path.lexists(f"{self.path}-journal"):
+                # Opening a writer can consume a journal before the rebuild guard runs.
+                # Inspect only the main file here. SQLite handles recovery on a normal open.
+                uri = self.path.absolute().as_uri() + "?mode=ro&immutable=1"
+                with closing(sqlite3.connect(uri, uri=True)) as probe:
+                    if _read_schema(probe) != EXPECTED_SCHEMA:
+                        raise CacheError(RECOVERY_ERROR)
+            self.db = self._connect()
+            schema = _read_schema(self.db)
+            self._needs_rebuild = bool(schema) and schema != EXPECTED_SCHEMA
+            if not schema:
+                with self.db:
+                    self.db.execute("BEGIN")
+                    for statement in SCHEMA:
+                        self.db.execute(statement)
         except BaseException:
             self._resources.close()
             raise
 
-    def _initialize(self):
-        version = self.db.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, 1, 2, SCHEMA_VERSION):
-            raise CacheError(f"Unsupported usage index schema. {REBUILD_HINT}")
-        self.db.executescript("""
-            CREATE TABLE IF NOT EXISTS files (
-                path TEXT PRIMARY KEY, provider TEXT NOT NULL, identity TEXT NOT NULL,
-                offset INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, anchor TEXT NOT NULL,
-                state TEXT NOT NULL, issues TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS events (
-                path TEXT NOT NULL, provider TEXT NOT NULL, event_id TEXT NOT NULL,
-                session TEXT NOT NULL, timestamp TEXT NOT NULL, model TEXT NOT NULL,
-                project TEXT NOT NULL, input_tokens INTEGER NOT NULL,
-                output_tokens INTEGER NOT NULL,
-                cache_read_tokens INTEGER, cache_write_tokens INTEGER, reasoning_tokens INTEGER,
-                cache_write_5m_tokens INTEGER, cache_write_1h_tokens INTEGER,
-                request_input_tokens INTEGER, claude_fresh_input_tokens INTEGER,
-                PRIMARY KEY(path, provider, event_id)
-            );
-            CREATE INDEX IF NOT EXISTS event_time ON events(timestamp);
-            CREATE INDEX IF NOT EXISTS event_identity
-                ON events(provider, event_id, path, timestamp);
-            CREATE INDEX IF NOT EXISTS event_provider_time
-                ON events(provider, timestamp, event_id, path);
-        """)
-        columns = {row[1] for row in self.db.execute("PRAGMA table_info(events)")}
-        if version == 1 and "request_input_tokens" not in columns:
-            self.db.execute("ALTER TABLE events ADD COLUMN request_input_tokens INTEGER")
-        if version in (1, 2) and "claude_fresh_input_tokens" not in columns:
-            self.db.execute("ALTER TABLE events ADD COLUMN claude_fresh_input_tokens INTEGER")
-        if version != SCHEMA_VERSION:
-            self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-        self.db.commit()
+    def _connect(self) -> sqlite3.Connection:
+        db = sqlite3.connect(self.path, timeout=1)
+        self._resources.callback(db.close)
+        if os.name != "nt":
+            self.path.chmod(0o600)
+        return db
 
     def close(self):
         self._resources.close()
@@ -155,6 +193,13 @@ class Index:
         *,
         files_by_provider: dict[str, list[Path]] | None = None,
     ) -> dict:
+        if self._needs_rebuild:
+            # Keep the cache lock while replacing the closed database, including on Windows.
+            self.db.close()
+            coverage = _rebuild_locked(self.path, paths, providers, files_by_provider)
+            self.db = self._connect()
+            self._needs_rebuild = False
+            return coverage
         result: dict = {
             "files": 0,
             "files_updated": 0,
@@ -528,31 +573,34 @@ class Index:
 def rebuild_index(paths: Paths, providers: list[str]) -> dict:
     """Build separately and replace only the derived index after a successful scan."""
     with index_lock(paths.cache):
-        target = paths.cache / "index.sqlite3"
-        if target.is_symlink() or (target.exists() and not target.is_file()):
-            raise CacheError("Usage index is not a regular file; choose a different --cache-dir.")
-        # Never remove SQLite recovery files or replace a database with pending WAL data.
-        # Older tool versions and external SQLite clients do not honor index.lock.
-        if any(os.path.lexists(f"{target}{suffix}") for suffix in ("-wal", "-shm", "-journal")):
-            raise CacheError(
-                "SQLite recovery files are present. Close other processes and try a normal "
-                "token query first, or choose a new --cache-dir. No index was replaced."
-            )
-        with TemporaryDirectory(prefix=".index-rebuild-", dir=paths.cache) as directory:
-            with Index(Path(directory)) as staged:
-                coverage = staged.sync(paths, providers)
-                if coverage["issues"].get("unreadable_file"):
-                    raise CacheError(
-                        "Rebuild encountered unreadable logs. Check source permissions and retry. "
-                        "No index was replaced."
-                    )
-                if staged.db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
-                    raise CacheError(
-                        "Rebuilt index failed its integrity check. No index was replaced."
-                    )
-                staged_path = staged.path
-            # Flush the completed database before the atomic, same-filesystem replacement.
-            with staged_path.open("rb+") as handle:
-                os.fsync(handle.fileno())
-            os.replace(staged_path, target)
-        return coverage
+        return _rebuild_locked(paths.cache / "index.sqlite3", paths, providers)
+
+
+def _rebuild_locked(
+    target: Path,
+    paths: Paths,
+    providers: list[str],
+    files_by_provider: dict[str, list[Path]] | None = None,
+) -> dict:
+    if target.is_symlink() or (target.exists() and not target.is_file()):
+        raise CacheError("Usage index is not a regular file; choose a different --cache-dir.")
+    # Never remove SQLite recovery files or replace a database with pending WAL data.
+    # Older tool versions and external SQLite clients do not honor index.lock.
+    if _has_wal_files(target) or os.path.lexists(f"{target}-journal"):
+        raise CacheError(RECOVERY_ERROR)
+    with TemporaryDirectory(prefix=".index-rebuild-", dir=target.parent) as directory:
+        with Index(Path(directory)) as staged:
+            coverage = staged.sync(paths, providers, files_by_provider=files_by_provider)
+            if coverage["issues"].get("unreadable_file"):
+                raise CacheError(
+                    "Rebuild encountered unreadable logs. Check source permissions and retry. "
+                    "No index was replaced."
+                )
+            if staged.db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                raise CacheError("Rebuilt index failed its integrity check. No index was replaced.")
+            staged_path = staged.path
+        # Flush the completed database before the atomic, same-filesystem replacement.
+        with staged_path.open("rb+") as handle:
+            os.fsync(handle.fileno())
+        os.replace(staged_path, target)
+    return coverage

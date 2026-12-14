@@ -138,7 +138,6 @@ def test_v5_checkpoint_reparses_claude_components(paths):
         index.db.execute("UPDATE files SET state=?", (json.dumps({"parser_version": 5}),))
         index.db.execute("UPDATE events SET input_tokens=102, request_input_tokens=NULL")
         index.db.execute("ALTER TABLE events DROP COLUMN claude_fresh_input_tokens")
-        index.db.execute("PRAGMA user_version=2")
         index.db.commit()
     with Index(paths.cache) as index:
         assert index.sync(paths, ["claude"])["files_updated"] == 1
@@ -311,7 +310,7 @@ def test_parser_version_change_rebuilds_existing_index(paths):
     assert events[0]["input_tokens"] == 100
 
 
-def test_v1_index_migrates_and_reparses_request_boundaries(paths):
+def test_missing_usage_columns_rebuild_request_boundaries(paths):
     write_rows(paths.codex / "sessions/a.jsonl", [codex_meta(), codex_usage(100, 10)])
     with Index(paths.cache) as index:
         index.sync(paths, ["codex"])
@@ -320,12 +319,10 @@ def test_v1_index_migrates_and_reparses_request_boundaries(paths):
         index.db.execute("UPDATE files SET state=?", (json.dumps(state),))
         index.db.execute("ALTER TABLE events DROP COLUMN request_input_tokens")
         index.db.execute("ALTER TABLE events DROP COLUMN claude_fresh_input_tokens")
-        index.db.execute("PRAGMA user_version=1")
         index.db.commit()
     with Index(paths.cache) as index:
         result = index.sync(paths, ["codex"])
         events = index.events(paths, ["codex"])
-        assert index.db.execute("PRAGMA user_version").fetchone()[0] == 3
     assert result["files_updated"] == 1
     assert len(events) == 1
     assert events[0]["input_tokens"] == events[0]["request_input_tokens"] == 100
