@@ -99,20 +99,7 @@ def token_report(
                     refresh=settings.refresh,
                     timeout=settings.timeout,
                 )
-            files_by_provider = {
-                provider: settings.paths.files(provider) for provider in settings.providers
-            }
-            coverage = index.sync(
-                settings.paths, settings.providers, files_by_provider=files_by_provider
-            )
-            events, index_stats = index.coverage_events(
-                settings.paths,
-                settings.providers,
-                start,
-                end,
-                files_by_provider=files_by_provider,
-            )
-            coverage.update(index_stats)
+            events, coverage = index.query(settings.paths, settings.providers, start, end)
         pricing = pricing_future.result() if pricing_future is not None else None
     result = summarize(events, start, end, by, settings.zone, coverage, pricing, prefiltered=True)
     result["period"]["label"] = (

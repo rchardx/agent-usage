@@ -5,9 +5,10 @@ import json
 import os
 import sqlite3
 from collections import Counter
+from collections.abc import Iterable
 from contextlib import ExitStack, closing
-from dataclasses import asdict
 from datetime import UTC, datetime
+from operator import attrgetter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -57,10 +58,61 @@ HAS_USAGE = "(input_tokens>0 OR output_tokens>0)"
 EVENT_TIME = f"MIN(CASE WHEN {HAS_USAGE} THEN timestamp END)"
 MAX_LINE_BYTES = 32 * 1024 * 1024
 PARSERS = {"codex": parse_codex, "claude": parse_claude, "pi": parse_pi, "omp": parse_omp}
+EVENT_METADATA = ("session", "model", "project")
+EVENT_FIELDS = ("provider", "event_id", "timestamp", *EVENT_METADATA, *INDEX_METRICS)
+EVENT_VALUES = attrgetter(*EVENT_FIELDS)
 
 
-def _utc_iso(value: datetime) -> tuple[str | None, int]:
+def _event_upsert() -> str:
+    columns = ("path", *EVENT_FIELDS, "request_input_tokens")
+    fields = ",".join(columns)
+    placeholders = ",".join("?" for _ in columns)
+    # Streaming rows may update a message's counts. Keep monotonic maxima per component.
+    updates = ",".join(
+        f"{key}=CASE WHEN events.{key} IS NULL THEN excluded.{key} "
+        f"WHEN excluded.{key} IS NULL THEN events.{key} "
+        f"ELSE MAX(events.{key},excluded.{key}) END"
+        for key in INDEX_METRICS
+    )
+    metadata = ",".join(
+        f"{key}=CASE WHEN events.input_tokens=0 AND events.output_tokens=0 "
+        f"THEN excluded.{key} ELSE events.{key} END"
+        for key in EVENT_METADATA
+    )
+    return (
+        f"INSERT INTO events ({fields}) VALUES ({placeholders}) "
+        f"ON CONFLICT(path,provider,event_id) DO UPDATE SET {updates}, "
+        "request_input_tokens=CASE "
+        "WHEN COALESCE(events.request_input_tokens,0)<0 "
+        "OR COALESCE(excluded.request_input_tokens,0)<0 THEN -1 "
+        "WHEN events.request_input_tokens IS NULL THEN excluded.request_input_tokens "
+        "WHEN excluded.request_input_tokens IS NULL THEN events.request_input_tokens "
+        "ELSE MAX(events.request_input_tokens,excluded.request_input_tokens) END, "
+        f"{metadata}, timestamp=CASE "
+        "WHEN events.input_tokens=0 AND events.output_tokens=0 THEN excluded.timestamp "
+        "WHEN excluded.input_tokens=0 AND excluded.output_tokens=0 THEN events.timestamp "
+        "ELSE MIN(events.timestamp,excluded.timestamp) END"
+    )
+
+
+EVENT_UPSERT = _event_upsert()
+
+# Deduplicate copied/archived transcripts using provider request identities.
+MERGED_COLUMNS = ",".join(
+    [
+        f"{EVENT_TIME} AS timestamp",
+        *(f"MIN(CASE WHEN {HAS_USAGE} THEN {key} END) AS {key}" for key in EVENT_METADATA),
+        *(f"MAX({key}) AS {key}" for key in INDEX_METRICS),
+        "CASE WHEN MIN(request_input_tokens)<0 THEN -1 "
+        "ELSE MAX(request_input_tokens) END AS request_input_tokens",
+    ]
+)
+
+
+def _utc_iso(value: datetime | None) -> tuple[str | None, int]:
     """Convert an aware datetime to UTC ISO text, or classify year-1/9999 overflow."""
+    if value is None:
+        return None, 0
     try:
         return value.astimezone(UTC).isoformat(), 0
     except OverflowError:
@@ -149,57 +201,23 @@ class Index:
         handle.seek(offset)
         return hashlib.sha256(data).hexdigest()
 
-    def add(self, path: str, event: UsageEvent):
-        raw = asdict(event)
-        if raw.pop("multi_request"):
-            # Negative sentinel marks multi-request/iterated rows so they stay distinct
-            # from NULL (pending cache fields that a later streaming update can complete).
-            raw["request_input_tokens"] = -1
-        data = {"path": path, **raw}
-        fields = ",".join(data)
-        placeholders = ",".join("?" for _ in data)
-        # Streaming rows may update a message's counts. Keep monotonic maxima per component.
-        updates = ",".join(
-            f"{key}=CASE WHEN events.{key} IS NULL THEN excluded.{key} "
-            f"WHEN excluded.{key} IS NULL THEN events.{key} "
-            f"ELSE MAX(events.{key},excluded.{key}) END"
-            for key in INDEX_METRICS
-        )
-        metadata = ",".join(
-            f"{key}=CASE WHEN events.input_tokens=0 AND events.output_tokens=0 "
-            f"THEN excluded.{key} ELSE events.{key} END"
-            for key in ("session", "model", "project")
-        )
-        self.db.execute(
-            f"INSERT INTO events ({fields}) VALUES ({placeholders}) "
-            f"ON CONFLICT(path,provider,event_id) DO UPDATE SET {updates}, "
-            "request_input_tokens=CASE "
-            "WHEN COALESCE(events.request_input_tokens,0)<0 "
-            "OR COALESCE(excluded.request_input_tokens,0)<0 THEN -1 "
-            "WHEN events.request_input_tokens IS NULL THEN excluded.request_input_tokens "
-            "WHEN excluded.request_input_tokens IS NULL THEN events.request_input_tokens "
-            "ELSE MAX(events.request_input_tokens,excluded.request_input_tokens) END, "
-            f"{metadata}, timestamp=CASE "
-            "WHEN events.input_tokens=0 AND events.output_tokens=0 THEN excluded.timestamp "
-            "WHEN excluded.input_tokens=0 AND excluded.output_tokens=0 THEN events.timestamp "
-            "ELSE MIN(events.timestamp,excluded.timestamp) END",
-            list(data.values()),
-        )
+    def add(self, path: str, event: UsageEvent) -> None:
+        # Keep iterated rows distinct from NULL, which later updates can complete.
+        request_size = -1 if event.multi_request else event.request_input_tokens
+        self.db.execute(EVENT_UPSERT, (path, *EVENT_VALUES(event), request_size))
 
-    def sync(
-        self,
-        paths: Paths,
-        providers: list[str],
-        *,
-        files_by_provider: dict[str, list[Path]] | None = None,
-    ) -> dict:
+    def sync(self, paths: Paths, providers: list[str]) -> dict:
+        coverage, _ = self._sync(paths, providers)
+        return coverage
+
+    def _sync(self, paths: Paths, providers: list[str]) -> tuple[dict, list[Path]]:
         if self._needs_rebuild:
             # Keep the cache lock while replacing the closed database, including on Windows.
             self.db.close()
-            coverage = _rebuild_locked(self.path, paths, providers, files_by_provider)
+            rebuilt = _rebuild_locked(self.path, paths, providers)
             self.db = self._connect()
             self._needs_rebuild = False
-            return coverage
+            return rebuilt
         result: dict = {
             "files": 0,
             "files_updated": 0,
@@ -213,46 +231,38 @@ class Index:
                 "SELECT path,identity,offset,mtime_ns,anchor,state,issues FROM files"
             )
         }
+        active: list[Path] = []
         total_issues: Counter = Counter()
         for provider in providers:
-            files = (
-                files_by_provider[provider]
-                if files_by_provider is not None
-                else paths.files(provider)
-            )
+            files = paths.files(provider)
+            sync_one = self._sync_sqlite_file if provider == "antigravity" else self._sync_file
             summary = {
                 "files": len(files),
                 "root_exists": paths.root_exists(provider),
                 "issues": {},
             }
             issues: Counter = Counter()
-            surviving: list[Path] = []
             for path in files:
                 try:
-                    sync_one = (
-                        self._sync_sqlite_file if provider == "antigravity" else self._sync_file
-                    )
                     updated, read, found = sync_one(path, provider, saved_rows.get(str(path)))
                     result["files_updated"] += updated
                     result["bytes_read"] += read
                     issues.update(found)
-                    surviving.append(path)
                 except OSError:
                     issues["unreadable_file"] += 1
+                    # Retain cached events only for files that still exist.
                     try:
-                        if path.is_file():
-                            surviving.append(path)
+                        if not path.is_file():
+                            continue
                     except OSError:
-                        pass
-            if files_by_provider is not None:
-                files_by_provider[provider] = surviving
-            # Query only discoverable files; deleted logs don't become invisible history.
+                        continue
+                active.append(path)
             summary["issues"] = dict(issues)
             result["providers"][provider] = summary
             result["files"] += len(files)
             total_issues.update(issues)
         result["issues"] = dict(total_issues)
-        return result
+        return result, active
 
     @staticmethod
     def _load_checkpoint(saved) -> tuple[dict, dict]:
@@ -404,40 +414,11 @@ class Index:
                 reported["pending_bytes"] = pending
             return 1, offset - start, reported
 
-    def _load_active_files(
-        self,
-        paths: Paths,
-        providers: list[str],
-        files_by_provider: dict[str, list[Path]] | None = None,
-    ) -> None:
+    def _load_active_files(self, files: Iterable[Path]) -> None:
         self.db.execute("CREATE TEMP TABLE IF NOT EXISTS active_files(path TEXT PRIMARY KEY)")
         self.db.execute("DELETE FROM active_files")
-        active = [
-            (str(path),)
-            for provider in providers
-            for path in (
-                files_by_provider[provider]
-                if files_by_provider is not None
-                else paths.files(provider)
-            )
-        ]
-        if active:
-            self.db.executemany("INSERT OR IGNORE INTO active_files VALUES (?)", active)
-
-    @staticmethod
-    def _event_columns() -> str:
-        # Deduplicate copied/archived transcripts using provider request identities.
-        return ",".join(
-            [
-                f"{EVENT_TIME} AS timestamp",
-                *(
-                    f"MIN(CASE WHEN {HAS_USAGE} THEN {key} END) AS {key}"
-                    for key in ("session", "model", "project")
-                ),
-                *(f"MAX({key}) AS {key}" for key in INDEX_METRICS),
-                "CASE WHEN MIN(request_input_tokens)<0 THEN -1 "
-                "ELSE MAX(request_input_tokens) END AS request_input_tokens",
-            ]
+        self.db.executemany(
+            "INSERT OR IGNORE INTO active_files VALUES (?)", ((str(path),) for path in files)
         )
 
     @staticmethod
@@ -455,133 +436,94 @@ class Index:
             event["request_input_tokens"] = None
         return event
 
+    def _select_events(self, sql: str, params: tuple) -> list[dict]:
+        cursor = self.db.execute(sql, params)
+        cursor.row_factory = sqlite3.Row
+        return [self._merged_event(row) for row in cursor]
+
     def _fetch_all_active_events(self, providers: list[str]) -> list[dict]:
         if not providers:
             return []
         placeholders = ",".join("?" for _ in providers)
-        self.db.row_factory = sqlite3.Row
-        try:
-            columns = self._event_columns()
-            rows = self.db.execute(
-                f"SELECT provider,event_id,{columns} "
-                "FROM events JOIN active_files USING(path) "
-                f"WHERE provider IN ({placeholders}) "
-                f"GROUP BY provider,event_id HAVING {EVENT_TIME} IS NOT NULL",
-                providers,
-            ).fetchall()
-            return [self._merged_event(row) for row in rows]
-        finally:
-            self.db.row_factory = None
+        return self._select_events(
+            f"SELECT provider,event_id,{MERGED_COLUMNS} "
+            "FROM events JOIN active_files USING(path) "
+            f"WHERE provider IN ({placeholders}) "
+            f"GROUP BY provider,event_id HAVING {EVENT_TIME} IS NOT NULL",
+            tuple(providers),
+        )
 
-    def events(
-        self,
-        paths: Paths,
-        providers: list[str],
-        *,
-        files_by_provider: dict[str, list[Path]] | None = None,
-    ) -> list[dict]:
-        self._load_active_files(paths, providers, files_by_provider)
+    def events(self, paths: Paths, providers: list[str]) -> list[dict]:
+        """Read indexed events without syncing pending changes."""
+        self._load_active_files(path for name in providers for path in paths.files(name))
         return self._fetch_all_active_events(providers)
 
-    def coverage_events(
+    def query(
         self,
         paths: Paths,
         providers: list[str],
         start: datetime | None = None,
         end: datetime | None = None,
-        *,
-        files_by_provider: dict[str, list[Path]] | None = None,
     ) -> tuple[list[dict], dict]:
-        if not providers:
-            return [], {"indexed_events": 0, "earliest_record": None, "latest_record": None}
-        self._load_active_files(paths, providers, files_by_provider)
-        start_utc: str | None = None
-        end_utc: str | None = None
-        empty_window = False
-        if start is not None:
-            start_utc, start_overflow = _utc_iso(start)
-            if start_overflow > 0:
-                empty_window = True
-        if end is not None:
-            end_utc, end_overflow = _utc_iso(end)
-            if end_overflow < 0:
-                empty_window = True
+        """Sync once and return events in the window with full-history coverage."""
+        coverage, active = self._sync(paths, providers)
+        self._load_active_files(active)
+        start_utc, start_overflow = _utc_iso(start)
+        end_utc, end_overflow = _utc_iso(end)
+        empty_window = start_overflow > 0 or end_overflow < 0
         if not empty_window and start_utc is None:
             all_rows = self._fetch_all_active_events(providers)
-            stats = {
-                "indexed_events": len(all_rows),
-                "earliest_record": min((e["timestamp"] for e in all_rows), default=None),
-                "latest_record": max((e["timestamp"] for e in all_rows), default=None),
-            }
-            if end_utc is None:
-                return all_rows, stats
-            return [row for row in all_rows if row["timestamp"] < end_utc], stats
+            coverage.update(
+                indexed_events=len(all_rows),
+                earliest_record=min((e["timestamp"] for e in all_rows), default=None),
+                latest_record=max((e["timestamp"] for e in all_rows), default=None),
+            )
+            if end_utc is not None:
+                all_rows = [row for row in all_rows if row["timestamp"] < end_utc]
+            return all_rows, coverage
         placeholders = ",".join("?" for _ in providers)
-        cov_row = self.db.execute(
+        indexed_count, earliest, latest = self.db.execute(
             "SELECT COUNT(*), MIN(ts), MAX(ts) FROM ("
             "SELECT MIN(timestamp) AS ts FROM events JOIN active_files USING(path) "
             f"WHERE provider IN ({placeholders}) "
             f"AND {HAS_USAGE} GROUP BY provider, event_id)",
             providers,
         ).fetchone()
-        indexed_count, earliest, latest = cov_row if cov_row else (0, None, None)
-        stats = {
-            "indexed_events": indexed_count,
-            "earliest_record": earliest,
-            "latest_record": latest,
-        }
+        coverage.update(
+            indexed_events=indexed_count, earliest_record=earliest, latest_record=latest
+        )
         if not indexed_count or empty_window:
-            return [], stats
+            return [], coverage
         assert start_utc is not None
-        self.db.row_factory = sqlite3.Row
-        try:
-            columns = self._event_columns()
-            if end_utc is not None:
-                rows = self.db.execute(
-                    "WITH candidates AS ("
-                    "SELECT DISTINCT e0.provider, e0.event_id "
-                    "FROM events e0 JOIN active_files USING(path) "
-                    f"WHERE e0.provider IN ({placeholders}) "
-                    "AND e0.timestamp >= ? AND e0.timestamp < ?"
-                    ") "
-                    f"SELECT e.provider,e.event_id,{columns} "
-                    "FROM candidates JOIN events e USING(provider,event_id) "
-                    "JOIN active_files USING(path) "
-                    "GROUP BY e.provider,e.event_id "
-                    f"HAVING {EVENT_TIME} >= ? AND {EVENT_TIME} < ?",
-                    (*providers, start_utc, end_utc, start_utc, end_utc),
-                ).fetchall()
-            else:
-                rows = self.db.execute(
-                    "WITH candidates AS ("
-                    "SELECT DISTINCT e0.provider, e0.event_id "
-                    "FROM events e0 JOIN active_files USING(path) "
-                    f"WHERE e0.provider IN ({placeholders}) AND e0.timestamp >= ?"
-                    ") "
-                    f"SELECT e.provider,e.event_id,{columns} "
-                    "FROM candidates JOIN events e USING(provider,event_id) "
-                    "JOIN active_files USING(path) "
-                    "GROUP BY e.provider,e.event_id "
-                    f"HAVING {EVENT_TIME} >= ?",
-                    (*providers, start_utc, start_utc),
-                ).fetchall()
-            return [self._merged_event(row) for row in rows], stats
-        finally:
-            self.db.row_factory = None
+        # Find candidates using the time index, then merge all copies before applying
+        # the same window to the earliest positive usage for each request.
+        bounds = (start_utc,) if end_utc is None else (start_utc, end_utc)
+        candidate_end = "AND e0.timestamp < ?" if end_utc is not None else ""
+        merged_end = f"AND {EVENT_TIME} < ?" if end_utc is not None else ""
+        selected = self._select_events(
+            "WITH candidates AS ("
+            "SELECT DISTINCT e0.provider, e0.event_id "
+            "FROM events e0 JOIN active_files USING(path) "
+            f"WHERE e0.provider IN ({placeholders}) AND e0.timestamp >= ? {candidate_end}"
+            ") "
+            f"SELECT e.provider,e.event_id,{MERGED_COLUMNS} "
+            "FROM candidates JOIN events e USING(provider,event_id) "
+            "JOIN active_files USING(path) "
+            "GROUP BY e.provider,e.event_id "
+            f"HAVING {EVENT_TIME} >= ? {merged_end}",
+            (*providers, *bounds, *bounds),
+        )
+        return selected, coverage
 
 
 def rebuild_index(paths: Paths, providers: list[str]) -> dict:
     """Build separately and replace only the derived index after a successful scan."""
     with index_lock(paths.cache):
-        return _rebuild_locked(paths.cache / "index.sqlite3", paths, providers)
+        coverage, _ = _rebuild_locked(paths.cache / "index.sqlite3", paths, providers)
+        return coverage
 
 
-def _rebuild_locked(
-    target: Path,
-    paths: Paths,
-    providers: list[str],
-    files_by_provider: dict[str, list[Path]] | None = None,
-) -> dict:
+def _rebuild_locked(target: Path, paths: Paths, providers: list[str]) -> tuple[dict, list[Path]]:
     if target.is_symlink() or (target.exists() and not target.is_file()):
         raise CacheError("Usage index is not a regular file; choose a different --cache-dir.")
     # Never remove SQLite recovery files or replace a database with pending WAL data.
@@ -590,7 +532,7 @@ def _rebuild_locked(
         raise CacheError(RECOVERY_ERROR)
     with TemporaryDirectory(prefix=".index-rebuild-", dir=target.parent) as directory:
         with Index(Path(directory)) as staged:
-            coverage = staged.sync(paths, providers, files_by_provider=files_by_provider)
+            coverage, active = staged._sync(paths, providers)
             if coverage["issues"].get("unreadable_file"):
                 raise CacheError(
                     "Rebuild encountered unreadable logs. Check source permissions and retry. "
@@ -603,4 +545,4 @@ def _rebuild_locked(
         with staged_path.open("rb+") as handle:
             os.fsync(handle.fileno())
         os.replace(staged_path, target)
-    return coverage
+    return coverage, active

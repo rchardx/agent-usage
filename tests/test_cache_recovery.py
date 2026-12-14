@@ -153,6 +153,7 @@ def test_automatic_rebuild_respects_provider_selection(paths, monkeypatch):
     assert json.loads(result.stdout)["doctor"]["coverage"]["files_updated"] == 1
     assert discovered == ["claude"]
     report = json.loads(query(paths).stdout)["tokens"]
+    assert discovered == ["claude", *PROVIDERS]
     assert report["coverage"]["files_updated"] == 1
     assert report["totals"]["events"] == 2
 
@@ -251,11 +252,11 @@ def test_failed_rebuild_preserves_original_and_cleans_staging(paths, monkeypatch
         if failure == "replace":
             raise PermissionError("synthetic replace denied")
         if failure == "unreadable":
-            return {"issues": {"unreadable_file": 1}}
+            raise PermissionError("synthetic unreadable file")
         raise sqlite3.OperationalError("synthetic scan failure")
 
     target = {"replace": "agent_usage.index.os.replace", "disk": "agent_usage.index.os.fsync"}
-    monkeypatch.setattr(target.get(failure, "agent_usage.index.Index.sync"), fail)
+    monkeypatch.setattr(target.get(failure, "agent_usage.index.Index._sync_file"), fail)
     expected = KeyboardInterrupt if failure == "interrupt" else (OSError, sqlite3.Error, CacheError)
     with pytest.raises(expected):
         rebuild_index(paths, PROVIDERS)
