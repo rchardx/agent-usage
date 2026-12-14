@@ -12,12 +12,12 @@ from operator import attrgetter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from .antigravity import parse_antigravity_db
 from .cache import REBUILD_HINT, CacheError, index_lock
 from .models import UsageEvent
 from .parsers import (
     METRICS,
     PARSER_VERSION,
-    parse_antigravity_db,
     parse_claude,
     parse_codex,
     parse_omp,

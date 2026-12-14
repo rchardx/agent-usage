@@ -9,9 +9,9 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from . import USER_AGENT
+from .antigravity import strip_effort_suffix
 from .cache import write_json
 from .models import utc_now
-from .parsers import ANTIGRAVITY_EFFORTS
 
 SOURCE = "https://models.dev/api.json?type=all"
 CACHE_SECONDS = 86400
@@ -62,14 +62,6 @@ def _strip_models_prefix(model: str) -> str:
     if model.startswith("models/") and len(model) > len("models/"):
         return model.removeprefix("models/")
     return model
-
-
-def _strip_effort_suffix(model: str) -> str | None:
-    for effort in ANTIGRAVITY_EFFORTS:
-        suffix = f"-{effort}"
-        if model.endswith(suffix) and len(model) > len(suffix):
-            return model.removesuffix(suffix)
-    return None
 
 
 def _has_catalog_cost(catalog_provider: str | None, model_id: str, models: dict) -> bool:
@@ -157,11 +149,11 @@ def resolve_catalog(provider: str, model: str, models: dict) -> tuple[str | None
         return exact_provider, exact_id
     if provider == "antigravity":
         if exact_provider is not None and exact_id in models.get(exact_provider, {}):
-            base_id = _strip_effort_suffix(exact_id)
+            base_id = strip_effort_suffix(exact_id)
             if base_id is not None and _has_catalog_cost(exact_provider, base_id, models):
                 return exact_provider, base_id
             return exact_provider, exact_id
-        stripped = _strip_effort_suffix(model)
+        stripped = strip_effort_suffix(model)
         if stripped is not None:
             base_provider, base_id = _resolve_exact(provider, stripped, models)
             if _has_catalog_cost(base_provider, base_id, models):
