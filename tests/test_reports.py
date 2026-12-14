@@ -10,7 +10,6 @@ from agent_usage.parsers import parse_claude
 from agent_usage.providers import normalize_claude, normalize_codex
 from agent_usage.reports import (
     account_report,
-    aggregate,
     period,
     save_snapshot,
     snapshot_path,
@@ -77,9 +76,10 @@ def test_claude_disabled_extra_usage_is_not_zero_balance():
 
 def test_totals_do_not_double_count_cache_or_reasoning_and_keep_field_coverage():
     event, _ = parse_claude(claude_usage(), {}, "fallback")
-    second = asdict(event)
-    second["reasoning_tokens"] = None
-    result = aggregate([asdict(event), second])["metrics"]
+    first = asdict(event)
+    rows = [first, first | {"reasoning_tokens": None}]
+    report = summarize(rows, None, datetime(2026, 11, 1, tzinfo=UTC), "provider", UTC, {})
+    result = report["totals"]["metrics"]
     assert result["total_tokens"]["tokens"] == 264
     assert result["input_tokens"]["tokens"] == 244
     assert result["fresh_input_tokens"]["tokens"] == 4

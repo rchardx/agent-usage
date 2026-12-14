@@ -3,7 +3,6 @@
 import json
 import urllib.error
 import urllib.request
-from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -263,9 +262,22 @@ class Pricing:
         default_factory=dict, init=False, repr=False, compare=False
     )
 
-    def metadata(self) -> dict:
+    def metadata(self, models: set[tuple[str, str]]) -> dict:
+        matches = []
+        for agent, model in sorted(models):
+            compiled = self._compile_model(agent, model)
+            entry = self.models.get(compiled.provider, {}).get(compiled.model_id)
+            matches.append(
+                {
+                    "agent": agent,
+                    "provider": compiled.provider,
+                    "model": model,
+                    "cost_per_million_usd": entry.get("cost") if entry else None,
+                }
+            )
         return {
             "source": SOURCE,
+            "models": matches,
             "status": self.status,
             "fetched_at": self.fetched_at,
             "currency": "USD",
@@ -493,34 +505,3 @@ def load_pricing(cache: Path, *, offline=False, refresh=False, timeout=10) -> Pr
     except OSError:
         error = "Could not cache models.dev prices."
     return Pricing(models, "live", fetched_at, error)
-
-
-def cost_summary(events: list[dict]) -> dict:
-    total = Decimal(0)
-    priced = 0
-    reasons: Counter = Counter()
-    details: Counter = Counter()
-    components = {key: Decimal(0) for key in ("fresh_input", "cache_read", "cache_write", "output")}
-    for event in events:
-        estimate = event["_cost"]
-        if estimate["amount"] is None:
-            reasons[estimate["reason"]] += 1
-            details[(event["provider"], event["model"], estimate["reason"])] += 1
-        else:
-            priced += 1
-            total += estimate["amount"]
-            for key, amount in estimate["components"].items():
-                components[key] += amount
-    return {
-        "currency": "USD",
-        "amount": money(total) if priced == len(events) else None,
-        "known_amount": money(total),
-        "priced_events": priced,
-        "total_events": len(events),
-        "unpriced_reasons": dict(reasons),
-        "unpriced_details": [
-            {"provider": provider, "model": model, "reason": reason, "events": count}
-            for (provider, model, reason), count in sorted(details.items())
-        ],
-        "known_components": {key: money(value) for key, value in components.items()},
-    }

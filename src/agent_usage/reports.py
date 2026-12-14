@@ -1,6 +1,6 @@
 import hashlib
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -13,7 +13,7 @@ from .cache import write_json as save_snapshot
 from .models import AccountReport, ProbeError, utc_now
 from .parsers import METRICS
 from .paths import Paths
-from .pricing import Pricing, cost_summary, money, resolve_catalog
+from .pricing import Pricing, money
 from .providers import (
     antigravity_non_subscription_mode,
     antigravity_override_mode,
@@ -176,11 +176,11 @@ COST_COMPONENTS = ("fresh_input", "cache_read", "cache_write", "output")
 
 @dataclass
 class _AggregateState:
+    pricing: Pricing | None
     n_events: int = 0
     sessions: set[tuple[str, str]] = field(default_factory=set)
     counts: dict[str, int] = field(default_factory=lambda: dict.fromkeys(ALL_METRICS, 0))
     sums: dict[str, int] = field(default_factory=lambda: dict.fromkeys(ALL_METRICS, 0))
-    has_cost: bool = False
     priced: int = 0
     cost_total: Decimal = Decimal(0)
     cost_components: dict[str, Decimal] = field(
@@ -189,14 +189,49 @@ class _AggregateState:
     unpriced_reasons: Counter[str] = field(default_factory=Counter)
     unpriced_details: Counter[tuple[str, str, str]] = field(default_factory=Counter)
 
+    def add(self, event: dict) -> None:
+        self.n_events += 1
+        self.sessions.add((event["provider"], event["session"]))
+        counts, sums = self.counts, self.sums
+        for key in METRICS:
+            value = event.get(key)
+            if value is not None:
+                counts[key] += 1
+                sums[key] += value
+
+        inp, out = event.get("input_tokens"), event.get("output_tokens")
+        read, write = event.get("cache_read_tokens"), event.get("cache_write_tokens")
+        reasoning = event.get("reasoning_tokens")
+        if inp is not None and read is not None and write is not None:
+            counts["fresh_input_tokens"] += 1
+            sums["fresh_input_tokens"] += inp - read - write
+        if out is not None and reasoning is not None:
+            counts["non_reasoning_output_tokens"] += 1
+            sums["non_reasoning_output_tokens"] += out - reasoning
+        if inp is not None and out is not None:
+            counts["total_tokens"] += 1
+            sums["total_tokens"] += inp + out
+
+        if self.pricing is None:
+            return
+        estimate = self.pricing.estimate(event)
+        if estimate["amount"] is None:
+            reason = estimate["reason"]
+            self.unpriced_reasons[reason] += 1
+            self.unpriced_details[(event["provider"], event["model"], reason)] += 1
+        else:
+            self.priced += 1
+            self.cost_total += estimate["amount"]
+            for key, amount in estimate["components"].items():
+                self.cost_components[key] += amount
+
     def merge(self, other: "_AggregateState") -> None:
         self.n_events += other.n_events
         self.sessions.update(other.sessions)
         for key in ALL_METRICS:
             self.counts[key] += other.counts[key]
             self.sums[key] += other.sums[key]
-        if other.has_cost:
-            self.has_cost = True
+        if self.pricing is not None:
             self.priced += other.priced
             self.cost_total += other.cost_total
             for comp in COST_COMPONENTS:
@@ -219,7 +254,7 @@ class _AggregateState:
                 for key in ALL_METRICS
             },
         }
-        if self.has_cost:
+        if self.pricing is not None:
             result["estimated_cost"] = {
                 "currency": "USD",
                 "amount": money(self.cost_total) if self.priced == n else None,
@@ -238,72 +273,6 @@ class _AggregateState:
         return result
 
 
-def _accumulate(events: list[dict], costs: list[dict] | None = None) -> _AggregateState:
-    state = _AggregateState(n_events=len(events))
-    counts = state.counts
-    sums = state.sums
-    sessions = state.sessions
-    has_inline_cost = costs is None and bool(events) and "_cost" in events[0]
-    if costs is not None and events:
-        state.has_cost = True
-    elif has_inline_cost:
-        state.has_cost = True
-    for idx, event in enumerate(events):
-        sessions.add((event["provider"], event["session"]))
-        inp = event.get("input_tokens")
-        out = event.get("output_tokens")
-        read = event.get("cache_read_tokens")
-        write = event.get("cache_write_tokens")
-        reas = event.get("reasoning_tokens")
-        cw5 = event.get("cache_write_5m_tokens")
-        cw1 = event.get("cache_write_1h_tokens")
-        if inp is not None:
-            counts["input_tokens"] += 1
-            sums["input_tokens"] += inp
-        if out is not None:
-            counts["output_tokens"] += 1
-            sums["output_tokens"] += out
-        if read is not None:
-            counts["cache_read_tokens"] += 1
-            sums["cache_read_tokens"] += read
-        if write is not None:
-            counts["cache_write_tokens"] += 1
-            sums["cache_write_tokens"] += write
-        if reas is not None:
-            counts["reasoning_tokens"] += 1
-            sums["reasoning_tokens"] += reas
-            if out is not None:
-                counts["non_reasoning_output_tokens"] += 1
-                sums["non_reasoning_output_tokens"] += out - reas
-        if cw5 is not None:
-            counts["cache_write_5m_tokens"] += 1
-            sums["cache_write_5m_tokens"] += cw5
-        if cw1 is not None:
-            counts["cache_write_1h_tokens"] += 1
-            sums["cache_write_1h_tokens"] += cw1
-        if inp is not None and read is not None and write is not None:
-            counts["fresh_input_tokens"] += 1
-            sums["fresh_input_tokens"] += inp - read - write
-        if inp is not None and out is not None:
-            counts["total_tokens"] += 1
-            sums["total_tokens"] += inp + out
-        estimate = (
-            costs[idx] if costs is not None else (event["_cost"] if has_inline_cost else None)
-        )
-        if estimate is not None:
-            if estimate["amount"] is None:
-                reason = estimate["reason"]
-                state.unpriced_reasons[reason] += 1
-                state.unpriced_details[(event["provider"], event["model"], reason)] += 1
-            else:
-                state.priced += 1
-                state.cost_total += estimate["amount"]
-                comps = estimate["components"]
-                for comp in COST_COMPONENTS:
-                    state.cost_components[comp] += comps[comp]
-    return state
-
-
 def summarize(
     events: list[dict],
     start,
@@ -315,42 +284,30 @@ def summarize(
     *,
     prefiltered: bool = False,
 ) -> dict:
-    selected_pairs: list[tuple[dict, datetime | None]] = []
-    if prefiltered:
-        selected_pairs = [(event, None) for event in events]
-    else:
-        for event in events:
-            ts = datetime.fromisoformat(event["timestamp"])
-            if (start is None or ts >= start) and ts < end:
-                selected_pairs.append((event, ts))
-    groups: dict[tuple, tuple[list[dict], list[dict] | None]] = {}
+    groups: defaultdict[tuple[str, str], _AggregateState] = defaultdict(
+        lambda: _AggregateState(pricing)
+    )
     unique_models: set[tuple[str, str]] = set()
-    for event, parsed_ts in selected_pairs:
+    for event in events:
+        ts = None if prefiltered else datetime.fromisoformat(event["timestamp"])
+        if ts is not None and ((start is not None and ts < start) or ts >= end):
+            continue
         provider = event["provider"]
         if pricing is not None:
             unique_models.add((provider, event["model"]))
         if by == "day":
-            ts = parsed_ts if parsed_ts is not None else datetime.fromisoformat(event["timestamp"])
+            ts = ts or datetime.fromisoformat(event["timestamp"])
             value = ts.astimezone(zone).date().isoformat()
-        elif by == "provider":
-            value = provider
         else:
             value = event[by]
-        bucket = groups.get((provider, value))
-        if bucket is None:
-            bucket = ([], [] if pricing is not None else None)
-            groups[(provider, value)] = bucket
-        bucket[0].append(event)
-        if bucket[1] is not None and pricing is not None:
-            bucket[1].append(pricing.estimate(event))
-    total_state = _AggregateState()
+        groups[provider, value].add(event)
+
+    total_state = _AggregateState(pricing)
     rendered_groups = []
-    for key in sorted(groups):
-        rows, row_costs = groups[key]
-        group_state = _accumulate(rows, row_costs)
-        total_state.merge(group_state)
-        rendered_groups.append({"provider": key[0], "group": key[1], **group_state.to_dict()})
-    n_selected = len(selected_pairs)
+    for provider, value in sorted(groups):
+        group = groups.pop((provider, value))
+        total_state.merge(group)
+        rendered_groups.append({"provider": provider, "group": value, **group.to_dict()})
     report: dict = {
         "scope": "local-records",
         "timezone": str(zone),
@@ -361,7 +318,7 @@ def summarize(
         "coverage": {
             **coverage,
             "indexed_events": coverage.get("indexed_events", len(events)),
-            "selected_events": n_selected,
+            "selected_events": total_state.n_events,
             "earliest_record": coverage["earliest_record"]
             if "earliest_record" in coverage
             else min((e["timestamp"] for e in events), default=None),
@@ -375,27 +332,8 @@ def summarize(
         },
     }
     if pricing is not None:
-        report["pricing"] = pricing.metadata()
-        if not n_selected:
-            report["totals"]["estimated_cost"] = cost_summary([])
-        matches = []
-        for provider, model in sorted(unique_models):
-            catalog_provider, model_id = resolve_catalog(provider, model, pricing.models)
-            match = pricing.models.get(catalog_provider, {}).get(model_id)
-            matches.append(
-                {
-                    "agent": provider,
-                    "provider": catalog_provider,
-                    "model": model,
-                    "cost_per_million_usd": match.get("cost") if match else None,
-                }
-            )
-        report["pricing"]["models"] = matches
+        report["pricing"] = pricing.metadata(unique_models)
     return report
-
-
-def aggregate(events: list[dict]) -> dict:
-    return _accumulate(events).to_dict()
 
 
 def envelope(**parts: Any) -> dict:
