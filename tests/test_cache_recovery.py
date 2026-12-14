@@ -57,12 +57,14 @@ def test_matching_layout_ignores_legacy_version_and_reuses_checkpoints(paths):
     assert database.read_bytes() == before
 
 
-@pytest.mark.parametrize("table", ["notes", "events"])
-def test_automatic_rebuild_leaves_unrelated_database_alone(paths, table):
+@pytest.mark.parametrize("tables", [("notes",), ("events",), ("files", "events")])
+def test_automatic_rebuild_leaves_unrelated_database_alone(paths, tables):
     paths.cache.mkdir()
     database = paths.cache / "index.sqlite3"
     with sqlite3.connect(database) as db:
-        db.execute(f"CREATE TABLE {table} (body TEXT)")
+        for table in tables:
+            db.execute(f"CREATE TABLE {table} (body TEXT)")
+            db.execute(f"INSERT INTO {table} VALUES ('unrelated')")
     db.close()
     before = database.read_bytes()
     result = query(paths)
@@ -72,21 +74,33 @@ def test_automatic_rebuild_leaves_unrelated_database_alone(paths, table):
     assert database.read_bytes() == before
 
 
-@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal", "committed-wal"])
 def test_automatic_rebuild_preserves_recovery_files(paths, suffix):
     seed(paths)
     database = paths.cache / "index.sqlite3"
-    with sqlite3.connect(database) as db:
-        db.execute("ALTER TABLE files ADD COLUMN obsolete INTEGER")
-    db.close()
-    before = database.read_bytes()
-    sidecar = Path(f"{database}{suffix}")
-    sidecar.write_bytes(b"synthetic recovery state")
+    if suffix == "committed-wal":
+        # Capture a crash image: only the WAL contains the committed schema change.
+        sidecar = Path(f"{database}-wal")
+        with sqlite3.connect(database) as db:
+            db.execute("PRAGMA journal_mode=WAL").fetchone()
+            db.execute("ALTER TABLE files ADD COLUMN obsolete INTEGER")
+            before = database.read_bytes()
+            recovery = sidecar.read_bytes()
+        db.close()
+        database.write_bytes(before)
+    else:
+        with sqlite3.connect(database) as db:
+            db.execute("ALTER TABLE files ADD COLUMN obsolete INTEGER")
+        db.close()
+        before = database.read_bytes()
+        sidecar = Path(f"{database}{suffix}")
+        recovery = b"synthetic recovery state"
+    sidecar.write_bytes(recovery)
     result = query(paths)
     assert result.exit_code == 1
     assert "recovery files" in result.stderr
     assert database.read_bytes() == before
-    assert sidecar.read_bytes() == b"synthetic recovery state"
+    assert sidecar.read_bytes() == recovery
 
 
 @pytest.mark.parametrize(

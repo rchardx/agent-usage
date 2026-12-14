@@ -68,8 +68,8 @@ def _utc_iso(value: datetime) -> tuple[str | None, int]:
         return None, (-1 if offset is not None and offset.total_seconds() > 0 else 1)
 
 
-def _has_recovery_files(path: Path) -> bool:
-    return any(os.path.lexists(f"{path}{suffix}") for suffix in ("-wal", "-shm", "-journal"))
+def _has_wal_files(path: Path) -> bool:
+    return os.path.lexists(f"{path}-wal") or os.path.lexists(f"{path}-shm")
 
 
 def _read_schema(db: sqlite3.Connection) -> set[str]:
@@ -80,9 +80,17 @@ def _read_schema(db: sqlite3.Connection) -> set[str]:
     # SQLite preserves the defining statements. Ignore whitespace changes.
     actual = {" ".join(sql.split()) for _, _, sql in objects}
     if actual and actual != EXPECTED_SCHEMA:
-        # A single table named "events" could belong to another application.
+        # Require recognizable checkpoint or usage columns in every surviving table.
+        signatures = {
+            "files": {"path", "provider", "anchor", "state"},
+            "events": {"path", "provider", "event_id", "input_tokens", "output_tokens"},
+        }
         tables = {name for kind, name, _ in objects if kind == "table"}
-        if tables - {"files", "events"} or (len(tables) < 2 and actual.isdisjoint(EXPECTED_SCHEMA)):
+        if not tables or any(
+            name not in signatures
+            or not signatures[name] <= {row[1] for row in db.execute(f"PRAGMA table_info({name})")}
+            for name in tables
+        ):
             raise CacheError("Unrecognized database in the usage cache. Choose a new --cache-dir.")
     return actual
 
@@ -95,7 +103,10 @@ class Index:
             self.path = cache / "index.sqlite3"
             if self.path.is_symlink():
                 raise CacheError("Usage index is a symbolic link; choose a different --cache-dir.")
-            if _has_recovery_files(self.path):
+            # An immutable probe cannot see committed schema changes in a WAL.
+            if _has_wal_files(self.path):
+                raise CacheError(RECOVERY_ERROR)
+            if os.path.lexists(f"{self.path}-journal"):
                 # Opening a writer can consume a journal before the rebuild guard runs.
                 # Inspect only the main file here. SQLite handles recovery on a normal open.
                 uri = self.path.absolute().as_uri() + "?mode=ro&immutable=1"
@@ -575,7 +586,7 @@ def _rebuild_locked(
         raise CacheError("Usage index is not a regular file; choose a different --cache-dir.")
     # Never remove SQLite recovery files or replace a database with pending WAL data.
     # Older tool versions and external SQLite clients do not honor index.lock.
-    if _has_recovery_files(target):
+    if _has_wal_files(target) or os.path.lexists(f"{target}-journal"):
         raise CacheError(RECOVERY_ERROR)
     with TemporaryDirectory(prefix=".index-rebuild-", dir=target.parent) as directory:
         with Index(Path(directory)) as staged:
