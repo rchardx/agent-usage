@@ -64,20 +64,27 @@ def account_panel(account: dict, zone) -> Panel:
         contents.append(
             Text("Use local token reports and API cost estimates for usage tracking.", style="dim")
         )
-        title_detail = account.get("plan") or auth_label
-        return Panel(
-            Group(*contents),
-            title=Text(f"{account['provider'].upper()}  ·  {title_detail}", style="bold"),
-            title_align="left",
-            padding=(1, 2),
-            border_style="blue",
-            expand=True,
-        )
+    else:
+        contents.extend(_allowance_details(account, zone))
+    title = (
+        f"{account['provider'].upper()}  ·  {account.get('plan') or auth_label or 'unknown plan'}"
+    )
+    return Panel(
+        Group(*contents),
+        title=Text(title, style="bold"),
+        title_align="left",
+        padding=(1, 2),
+        border_style="blue",
+        expand=True,
+    )
+
+
+def _allowance_windows(windows: list[dict], zone) -> Table:
     table = Table(box=box.SIMPLE_HEAD, expand=True, padding=(0, 1), leading=1)
     table.add_column("Allowance", ratio=2)
     table.add_column("Used", justify="right", ratio=1)
     table.add_column("Resets", ratio=3)
-    for window in account["windows"]:
+    for window in windows:
         minutes = window.get("duration_minutes")
         duration = (
             f"{minutes // 1440}d"
@@ -97,8 +104,15 @@ def account_panel(account: dict, zone) -> Panel:
             "unknown" if percent is None else f"{percent:g}%",
             display_time(window["resets_at"], zone),
         )
-    contents.append(table if account["windows"] else Text("Allowance windows: not reported"))
-    contents.append(Text(""))
+    return table
+
+
+def _allowance_details(account: dict, zone) -> list[Text | Table]:
+    windows = account["windows"]
+    contents: list[Text | Table] = [
+        _allowance_windows(windows, zone) if windows else Text("Allowance windows: not reported"),
+        Text(""),
+    ]
     resets = account.get("resets")
     count = resets.get("available_count") if resets else None
     contents.append(Text(f"Available resets    {count if count is not None else 'not reported'}"))
@@ -138,17 +152,7 @@ def account_panel(account: dict, zone) -> Panel:
         contents.extend((Text(""), Text(account["error"], style="yellow")))
     for warning in account.get("warnings", []):
         contents.append(Text(warning, style="dim"))
-    title = (
-        f"{account['provider'].upper()}  ·  {account.get('plan') or auth_label or 'unknown plan'}"
-    )
-    return Panel(
-        Group(*contents),
-        title=Text(title, style="bold"),
-        title_align="left",
-        padding=(1, 2),
-        border_style="blue",
-        expand=True,
-    )
+    return contents
 
 
 def render_quotas(report: dict, console: Console, zone):
@@ -156,13 +160,7 @@ def render_quotas(report: dict, console: Console, zone):
     console.rule(Text(f"Account allowances · {zone}", style="bold"), align="left")
     console.print()
     panels = [account_panel(account, zone) for account in report["accounts"]]
-    columns = (
-        3
-        if console.width >= 210 and len(panels) >= 3
-        else 2
-        if console.width >= 140 and len(panels) >= 2
-        else 1
-    )
+    columns = max(1, min(3, len(panels), console.width // 70))
     if columns > 1:
         for offset in range(0, len(panels), columns):
             row = panels[offset : offset + columns]
@@ -261,114 +259,69 @@ def bar(value: int, peak: int, width: int) -> str:
     return "█" * (eighths // 8) + ("", "▏", "▎", "▍", "▌", "▋", "▊", "▉")[eighths % 8]
 
 
+def _daily_columns(width: int, priced: bool) -> tuple[dict[str, str], int]:
+    # Display order differs from the priority for adding columns as space permits.
+    optional = (
+        ("input_tokens", "Input", 1),
+        ("cache_read_tokens", "Cache read", 3),
+        ("cache_write_tokens", "Cache write", 4),
+        ("cache_hit", "Cache hit", 5),
+        ("output_tokens", "Output", 2),
+    )
+    metric_width = 13
+    spare = width - 22 - metric_width * (2 + priced)
+    slots = spare // metric_width
+    columns = {key: title for key, title, priority in optional if priority <= slots}
+    spare -= len(columns) * metric_width
+    bar_width = min(40, spare - 4) if spare >= 14 else 0
+    columns["total_tokens"] = "Total"
+    return columns, bar_width
+
+
+def _daily_cell(key: str, metrics: dict) -> Text:
+    if key == "cache_hit":
+        return numeric_cell(cache_hit_text(metrics["cache_read_tokens"], metrics["input_tokens"]))
+    return numeric_cell(metric_text(metrics[key]), style="bold" if key == "total_tokens" else "")
+
+
 def render_daily(report: dict, console: Console, zone) -> None:
-    groups = report["groups"]
     by_day: dict[date, dict[str, dict]] = {}
-    for group in groups:
+    for group in report["groups"]:
         by_day.setdefault(date.fromisoformat(group["group"]), {})[group["provider"]] = group
     first, last = min(by_day), max(by_day)
-    days = [first + timedelta(days=offset) for offset in range((last - first).days + 1)]
     period = report["period"]
     start = datetime.fromisoformat(period["start"]) if period["start"] else None
     end = datetime.fromisoformat(period["end_exclusive"])
     priced = "pricing" in report
-    # Fixed metric columns scale to any number of providers; optional columns are
-    # added while they fit: input, output, cache read, cache write, hit rate, bar.
-    spare = console.width - 22 - 13 * (2 + priced)
-    show_input = spare >= 13
-    spare -= 13 * show_input
-    show_output = spare >= 13
-    spare -= 13 * show_output
-    show_cache_read = spare >= 13
-    spare -= 13 * show_cache_read
-    show_cache_write = spare >= 13
-    spare -= 13 * show_cache_write
-    show_hit = spare >= 13
-    spare -= 13 * show_hit
-    bar_width = min(40, spare - 4) if spare >= 14 else 0
+    columns, bar_width = _daily_columns(console.width, priced)
 
-    totals = report["totals"]["metrics"]
+    totals = report["totals"]
     table = Table(box=box.SIMPLE_HEAD, expand=True, padding=(0, 2), show_footer=True)
     table.add_column("Day", footer=Text("Total", style="bold"), justify="left", no_wrap=True)
-    if show_input:
-        table.add_column(
-            "Input", footer=numeric_cell(metric_text(totals["input_tokens"])), justify="right"
-        )
-    if show_cache_read:
-        table.add_column(
-            "Cache read",
-            footer=numeric_cell(metric_text(totals["cache_read_tokens"])),
-            justify="right",
-        )
-    if show_cache_write:
-        table.add_column(
-            "Cache write",
-            footer=numeric_cell(metric_text(totals["cache_write_tokens"])),
-            justify="right",
-        )
-    if show_hit:
-        table.add_column(
-            "Cache hit",
-            footer=numeric_cell(
-                cache_hit_text(totals["cache_read_tokens"], totals["input_tokens"])
-            ),
-            justify="right",
-        )
-    if show_output:
-        table.add_column(
-            "Output", footer=numeric_cell(metric_text(totals["output_tokens"])), justify="right"
-        )
-    table.add_column(
-        "Total",
-        footer=numeric_cell(metric_text(totals["total_tokens"]), style="bold"),
-        justify="right",
-    )
+    for key, title in columns.items():
+        table.add_column(title, footer=_daily_cell(key, totals["metrics"]), justify="right")
     if priced:
-        table.add_column(
-            "USD",
-            footer=numeric_cell(
-                cost_text(report["totals"].get("estimated_cost")), style="bold green"
-            ),
-            justify="right",
-        )
+        footer = numeric_cell(cost_text(totals.get("estimated_cost")), style="bold green")
+        table.add_column("USD", footer=footer, justify="right")
     if bar_width:
         table.add_column("", width=bar_width, justify="left", no_wrap=True)
+        peak = max(
+            sum(g["metrics"]["total_tokens"]["known_tokens"] for g in providers.values())
+            for providers in by_day.values()
+        )
 
-    rows = []
-    for day in days:
-        entries = by_day.get(day, {})
-        metrics = {
-            key: merge_metrics([g["metrics"][key] for g in entries.values()])
-            for key in (
-                "total_tokens",
-                "input_tokens",
-                "cache_read_tokens",
-                "cache_write_tokens",
-                "output_tokens",
-            )
-        }
+    metric_keys = [key for key in columns if key != "cache_hit"]
+    for offset in range((last - first).days + 1):
+        day = first + timedelta(days=offset)
+        entries = by_day.get(day, {}).values()
+        metrics = {key: merge_metrics([g["metrics"][key] for g in entries]) for key in metric_keys}
         day_start = datetime.combine(day, time(), zone)
         day_end = datetime.combine(day + timedelta(days=1), time(), zone)
         partial = (start is not None and day_start < start) or day_end > end
-        rows.append((day, entries, metrics, partial))
-    peak = max(row[2]["total_tokens"]["known_tokens"] for row in rows)
-    for day, entries, metrics, partial in rows:
-        cells: list[Text | str] = [Text(f"{day:%Y-%m-%d %a}" + (" ·" if partial else "  "))]
-        if show_input:
-            cells.append(numeric_cell(metric_text(metrics["input_tokens"])))
-        if show_cache_read:
-            cells.append(numeric_cell(metric_text(metrics["cache_read_tokens"])))
-        if show_cache_write:
-            cells.append(numeric_cell(metric_text(metrics["cache_write_tokens"])))
-        if show_hit:
-            cells.append(
-                numeric_cell(cache_hit_text(metrics["cache_read_tokens"], metrics["input_tokens"]))
-            )
-        if show_output:
-            cells.append(numeric_cell(metric_text(metrics["output_tokens"])))
-        cells.append(numeric_cell(metric_text(metrics["total_tokens"]), style="bold"))
+        label = Text(f"{day:%Y-%m-%d %a}" + (" ·" if partial else "  "))
+        cells = [label, *(_daily_cell(key, metrics) for key in columns)]
         if priced:
-            costs = [g["estimated_cost"] for g in entries.values() if "estimated_cost" in g]
+            costs = [g["estimated_cost"] for g in entries if "estimated_cost" in g]
             cells.append(
                 numeric_cell(cost_text(merge_costs(costs) if costs else None), style="green")
             )
@@ -382,7 +335,7 @@ def render_daily(report: dict, console: Console, zone) -> None:
     notes = ["  · partial day: the selected period starts or ends within it."]
     if bar_width:
         notes.append("  Bars scale to the busiest day.")
-    if show_hit:
+    if "cache_hit" in columns:
         notes.append("  Cache hit = cache read ÷ input.")
     notes.append("  All providers merge into each day; use --detail for per-provider breakdowns.")
     for note in notes:
@@ -409,33 +362,30 @@ def render_tokens(report: dict, console: Console, zone=None, detail: bool = Fals
     end = datetime.fromisoformat(period["end_exclusive"]).strftime("%Y-%m-%d %H:%M")
     console.print(Text(f"  {start} → {end}  ·  {report['timezone']}", style="dim"))
     console.print()
-    summary = Table.grid(expand=True, padding=(1, 2))
-    summary.add_column(ratio=1)
-    summary.add_column(ratio=1)
-    total = metric_text(report["totals"]["metrics"]["total_tokens"])
-    price = cost_text(report["totals"].get("estimated_cost"))
-    if "pricing" in report:
-        summary.add_column(ratio=1)
-    average = daily and console.width >= 100
-    if average:
-        summary.add_column(ratio=1)
-    summary.add_row(
-        Text(f"TOTAL TOKENS\n{total}", style="bold cyan"),
-        *(
-            [Text(f"API ESTIMATE · USD\n{price}", style="bold green")]
-            if "pricing" in report
-            else []
-        ),
-        Text(f"SESSIONS\n{report['totals']['sessions']}", style="bold"),
-        *([daily_average(report)] if average else []),
-    )
-    console.print(Panel(summary, box=box.ROUNDED, border_style="dim", padding=(0, 1)))
+    console.print(_token_summary(report, daily and console.width >= 100))
     console.print()
     if daily:
         render_daily(report, console, zone or ZoneInfo(report["timezone"]))
     else:
         render_breakdown(report, console)
     render_notes(report, console, daily)
+
+
+def _token_summary(report: dict, show_average: bool) -> Panel:
+    totals = report["totals"]
+    total = metric_text(totals["metrics"]["total_tokens"])
+    items = [Text(f"TOTAL TOKENS\n{total}", style="bold cyan")]
+    if "pricing" in report:
+        price = cost_text(totals.get("estimated_cost"))
+        items.append(Text(f"API ESTIMATE · USD\n{price}", style="bold green"))
+    items.append(Text(f"SESSIONS\n{totals['sessions']}", style="bold"))
+    if show_average:
+        items.append(daily_average(report))
+    summary = Table.grid(expand=True, padding=(1, 2))
+    for _ in items:
+        summary.add_column(ratio=1)
+    summary.add_row(*items)
+    return Panel(summary, box=box.ROUNDED, border_style="dim", padding=(0, 1))
 
 
 def daily_average(report: dict) -> Text:
@@ -446,8 +396,8 @@ def daily_average(report: dict) -> Text:
         )
         count = Decimal(span.total_seconds()) / 86400
     else:
-        days = sorted(date.fromisoformat(group["group"]) for group in report["groups"])
-        count = Decimal((days[-1] - days[0]).days + 1)
+        days = [group["group"] for group in report["groups"]]
+        count = Decimal((date.fromisoformat(max(days)) - date.fromisoformat(min(days))).days + 1)
     tokens = report["totals"]["metrics"]["total_tokens"]
     average = compact_number(round(tokens["known_tokens"] / count))
     text = average if tokens["tokens"] is not None else f"≥{average}*"
