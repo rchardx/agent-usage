@@ -208,10 +208,9 @@ def _error_reason(exc: Exception) -> str:
     return str(exc) if isinstance(exc, ValueError) else "unsupported_price_structure"
 
 
-@dataclass
+@dataclass(slots=True)
 class _CompiledRateTable:
     raw: dict
-    has_reasoning: bool
     rates: dict[str, Decimal | str] = field(default_factory=dict)
 
     def get(self, name: str) -> Decimal:
@@ -226,22 +225,107 @@ class _CompiledRateTable:
             raise ValueError(cached)
         return cached
 
+    def output_cost(self, event: dict) -> Decimal:
+        output_rate = self.get("output")
+        reasoning_rate = self.get("reasoning") if "reasoning" in self.raw else None
+        if reasoning_rate is None or reasoning_rate == output_rate:
+            return event["output_tokens"] * output_rate / MILLION
+        reasoning = event.get("reasoning_tokens")
+        if reasoning is None:
+            raise ValueError("unknown_reasoning_usage")
+        other = event["output_tokens"] - reasoning
+        return (other * output_rate + reasoning * reasoning_rate) / MILLION
 
-@dataclass
+    def write_cost(self, event: dict, write: int, pricing_provider: str | None) -> Decimal:
+        if write == 0:
+            return Decimal(0)
+        # Only Claude Code on Anthropic channels carries a 5m/1h TTL split; other
+        # agents and non-Anthropic gateways use the catalog cache_write rate.
+        if event["provider"] != "claude" or pricing_provider not in ANTHROPIC_TTL_PROVIDERS:
+            return write * self.get("cache_write") / MILLION
+        short = event.get("cache_write_5m_tokens")
+        long = event.get("cache_write_1h_tokens")
+        if short is None or long is None:
+            raise ValueError("unknown_cache_write_ttl")
+        if short + long != write:
+            raise ValueError("inconsistent_cache_write_ttl")
+        # models.dev cache_write describes 5m writes. Anthropic documents 1h at 2x input.
+        short_cost = short * self.get("cache_write") if short else Decimal(0)
+        long_cost = long * self.get("input") * 2 if long else Decimal(0)
+        return (short_cost + long_cost) / MILLION
+
+
+def _tier_size(item: dict) -> int:
+    size = item["tier"]["size"]
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        raise ValueError("invalid_price_tier")
+    return size
+
+
+def _compile_tiers(tiers: list[dict]) -> tuple[tuple[int, _CompiledRateTable], ...]:
+    # Validate every threshold before checking tier types, preserving error precedence.
+    tables = []
+    for tier in sorted(tiers, key=_tier_size):
+        selector = tier["tier"]
+        if selector.get("type", "context") != "context":
+            raise ValueError("unsupported_price_tier")
+        tables.append((selector["size"], _CompiledRateTable(tier)))
+    # Check the largest threshold first. The last entry wins ties.
+    return tuple(reversed(tables))
+
+
+@dataclass(slots=True)
 class _CompiledModel:
     provider: str | None
     model_id: str
-    priced: bool
-    has_cache_write: bool = False
     base_table: _CompiledRateTable | None = None
-    has_tiers: bool = False
-    tier_error: str | None = None
+    has_cache_write: bool = False
     tiers: tuple[tuple[int, _CompiledRateTable], ...] = ()
+    tier_error: str | None = None
     structure_error: str | None = None
 
+    @classmethod
+    def from_catalog(
+        cls, provider: str | None, model_id: str, entry: dict | None
+    ) -> "_CompiledModel":
+        if not isinstance(entry, dict):
+            return cls(provider, model_id)
+        cost = entry.get("cost")
+        if not isinstance(cost, dict):
+            return cls(provider, model_id, structure_error="unsupported_price_structure")
 
-def _compile_rate_table(raw: dict) -> _CompiledRateTable:
-    return _CompiledRateTable(raw=raw, has_reasoning="reasoning" in raw)
+        model = cls(
+            provider,
+            model_id,
+            base_table=_CompiledRateTable(cost),
+            has_cache_write=_has_cache_write_rate(cost),
+        )
+        tiers = cost.get("tiers")
+        legacy = cost.get("context_over_200k")
+        if tiers is None and legacy:
+            if not isinstance(legacy, dict):
+                return cls(provider, model_id, structure_error="unsupported_price_structure")
+            model.tiers = ((200_000, _CompiledRateTable(legacy)),)
+        elif tiers:
+            try:
+                model.tiers = _compile_tiers(tiers)
+            except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                model.tier_error = _error_reason(exc)
+        return model
+
+    def table_for(self, size: int | None) -> _CompiledRateTable:
+        assert self.base_table is not None
+        if not self.tiers and self.tier_error is None:
+            return self.base_table
+        if size is None:
+            raise ValueError("unknown_request_size_for_tier")
+        if self.tier_error is not None:
+            raise ValueError(self.tier_error)
+        # Tiers are full price tables. Never inherit missing rates from the base.
+        for threshold, table in self.tiers:
+            if size > threshold:
+                return table
+        return self.base_table
 
 
 @dataclass
@@ -257,7 +341,7 @@ class Pricing:
     def metadata(self, models: set[tuple[str, str]]) -> dict:
         matches = []
         for agent, model in sorted(models):
-            compiled = self._compile_model(agent, model)
+            compiled = self._model(agent, model)
             entry = self.models.get(compiled.provider, {}).get(compiled.model_id)
             matches.append(
                 {
@@ -281,170 +365,56 @@ class Pricing:
             ),
         }
 
-    def _compile_model(self, agent: str, model_name: str) -> _CompiledModel:
+    def _model(self, agent: str, model_name: str) -> _CompiledModel:
         key = (agent, model_name)
         cached = self._compiled.get(key)
-        if cached is not None:
-            return cached
-        provider, model_id = resolve_catalog(agent, model_name, self.models)
-        models = self.models.get(provider, {})
-        model = models.get(model_id) if isinstance(models, dict) else None
-        if not isinstance(model, dict):
-            compiled = _CompiledModel(provider=provider, model_id=model_id, priced=False)
-            self._compiled[key] = compiled
-            return compiled
-        try:
-            base_cost = model["cost"]
-            if not isinstance(base_cost, dict):
-                raise TypeError("Invalid cost mapping")
-            has_cw = _has_cache_write_rate(base_cost)
-            base_table = _compile_rate_table(base_cost)
-            raw_tiers = base_cost.get("tiers")
-            if raw_tiers is None and base_cost.get("context_over_200k"):
-                raw_tiers = [
-                    {**base_cost["context_over_200k"], "tier": {"type": "context", "size": 200000}}
-                ]
-            has_tiers = bool(raw_tiers)
-            tier_error: str | None = None
-            compiled_tiers: list[tuple[int, _CompiledRateTable]] = []
-            if raw_tiers:
-                try:
-                    for item in raw_tiers:
-                        threshold = item["tier"]["size"]
-                        if (
-                            isinstance(threshold, bool)
-                            or not isinstance(threshold, int)
-                            or threshold < 0
-                        ):
-                            raise ValueError("invalid_price_tier")
-                    for tier in sorted(raw_tiers, key=lambda item: item["tier"]["size"]):
-                        selector = tier["tier"]
-                        if selector.get("type", "context") != "context":
-                            raise ValueError("unsupported_price_tier")
-                        compiled_tiers.append((selector["size"], _compile_rate_table(tier)))
-                except (ValueError, TypeError, KeyError, AttributeError) as exc:
-                    tier_error = _error_reason(exc)
-            compiled = _CompiledModel(
-                provider=provider,
-                model_id=model_id,
-                priced=True,
-                has_cache_write=has_cw,
-                base_table=base_table,
-                has_tiers=has_tiers,
-                tier_error=tier_error,
-                tiers=tuple(compiled_tiers),
-            )
-        except (ValueError, TypeError, KeyError, AttributeError) as exc:
-            compiled = _CompiledModel(
-                provider=provider,
-                model_id=model_id,
-                priced=True,
-                structure_error=_error_reason(exc),
-            )
-        self._compiled[key] = compiled
-        return compiled
+        if cached is None:
+            provider, model_id = resolve_catalog(agent, model_name, self.models)
+            models = self.models.get(provider, {})
+            entry = models.get(model_id) if isinstance(models, dict) else None
+            cached = _CompiledModel.from_catalog(provider, model_id, entry)
+            self._compiled[key] = cached
+        return cached
 
     def estimate(self, event: dict) -> dict:
         agent = event["provider"]
-        compiled = self._compile_model(agent, event["model"])
-        provider, model_id = compiled.provider, compiled.model_id
-        if not compiled.priced:
-            return {"amount": None, "reason": "model_not_priced", "model": model_id}
-        if compiled.structure_error is not None:
-            return {"amount": None, "reason": compiled.structure_error, "model": model_id}
+        model = self._model(agent, event["model"])
+        if model.base_table is None:
+            reason = model.structure_error or "model_not_priced"
+            return {"amount": None, "reason": reason, "model": model.model_id}
         try:
-            assert compiled.base_table is not None
-            table = self._select_table(compiled, event)
+            table = model.table_for(event.get("request_input_tokens"))
             read, write = event.get("cache_read_tokens"), event.get("cache_write_tokens")
             if read is None:
                 raise ValueError("unknown_cache_usage")
             if write is None:
                 if (
                     agent == "claude"
-                    or provider in ANTHROPIC_TTL_PROVIDERS
-                    or compiled.has_cache_write
+                    or model.provider in ANTHROPIC_TTL_PROVIDERS
+                    or model.has_cache_write
                 ):
                     raise ValueError("unknown_cache_usage")
-                effective_write = 0
-            else:
-                effective_write = write
-            fresh = event["input_tokens"] - read - effective_write
+                write = 0
+            fresh = event["input_tokens"] - read - write
             if fresh < 0:
                 raise ValueError("inconsistent_cache_usage")
             fresh_cost = fresh * table.get("input") / MILLION
             read_cost = read * table.get("cache_read") / MILLION if read else Decimal(0)
-            write_cost = self._writes_compiled(table, event, effective_write, agent, provider)
-            output_price = table.get("output")
-            reasoning_price = table.get("reasoning") if table.has_reasoning else output_price
-            if reasoning_price != output_price:
-                reasoning = event.get("reasoning_tokens")
-                if reasoning is None:
-                    raise ValueError("unknown_reasoning_usage")
-                output_cost = (
-                    (event["output_tokens"] - reasoning) * output_price
-                    + reasoning * reasoning_price
-                ) / MILLION
-            else:
-                output_cost = event["output_tokens"] * output_price / MILLION
-            parts = {
-                "fresh_input": fresh_cost,
-                "cache_read": read_cost,
-                "cache_write": write_cost,
-                "output": output_cost,
-            }
+            write_cost = table.write_cost(event, write, model.provider)
+            output_cost = table.output_cost(event)
             return {
                 "amount": fresh_cost + read_cost + write_cost + output_cost,
-                "components": parts,
-                "model": model_id,
-                "pricing_provider": provider,
+                "components": {
+                    "fresh_input": fresh_cost,
+                    "cache_read": read_cost,
+                    "cache_write": write_cost,
+                    "output": output_cost,
+                },
+                "model": model.model_id,
+                "pricing_provider": model.provider,
             }
         except (ValueError, TypeError, KeyError, AttributeError, InvalidOperation) as exc:
-            reason = str(exc) if isinstance(exc, ValueError) else "unsupported_price_structure"
-            return {"amount": None, "reason": reason, "model": model_id}
-
-    @staticmethod
-    def _select_table(compiled: _CompiledModel, event: dict) -> _CompiledRateTable:
-        assert compiled.base_table is not None
-        if not compiled.has_tiers:
-            return compiled.base_table
-        size = event.get("request_input_tokens")
-        if size is None:
-            raise ValueError("unknown_request_size_for_tier")
-        if compiled.tier_error is not None:
-            raise ValueError(compiled.tier_error)
-        selected = compiled.base_table
-        for threshold, tier_table in compiled.tiers:
-            if size > threshold:
-                # Tiers are full price tables; absent cache rates must remain unknown.
-                selected = tier_table
-        return selected
-
-    @staticmethod
-    def _writes_compiled(
-        table: _CompiledRateTable,
-        event: dict,
-        write: int,
-        agent: str | None,
-        pricing_provider: str | None = None,
-    ) -> Decimal:
-        if write == 0:
-            return Decimal(0)
-        # Only Claude Code on Anthropic channels carries a 5m/1h TTL split; other
-        # agents and non-Anthropic gateways use the catalog cache_write rate.
-        if agent != "claude" or (
-            pricing_provider is not None and pricing_provider not in ANTHROPIC_TTL_PROVIDERS
-        ):
-            return write * table.get("cache_write") / MILLION
-        short = event.get("cache_write_5m_tokens")
-        long = event.get("cache_write_1h_tokens")
-        if short is None or long is None:
-            raise ValueError("unknown_cache_write_ttl")
-        if short + long != write:
-            raise ValueError("inconsistent_cache_write_ttl")
-        # models.dev cache_write describes 5m writes. Anthropic documents 1h at 2x input.
-        short_cost = short * table.get("cache_write") if short else Decimal(0)
-        long_cost = long * table.get("input") * 2 if long else Decimal(0)
-        return (short_cost + long_cost) / MILLION
+            return {"amount": None, "reason": _error_reason(exc), "model": model.model_id}
 
 
 def load_pricing(cache: Path, *, offline=False, refresh=False, timeout=10) -> Pricing:
