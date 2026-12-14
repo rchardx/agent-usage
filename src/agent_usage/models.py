@@ -9,11 +9,18 @@ def utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def unix_time(seconds: int | float) -> datetime:
+    try:
+        return datetime.fromtimestamp(seconds, UTC)
+    except (OverflowError, OSError) as exc:
+        raise ValueError("Timestamp out of range") from exc
+
+
 def iso_time(value: Any) -> str | None:
     if value is None:
         return None
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return datetime.fromtimestamp(value, UTC).isoformat()
+        return unix_time(value).isoformat()
     if isinstance(value, str):
         dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
         if dt.tzinfo is None:
@@ -87,6 +94,8 @@ class UsageEvent:
     cache_write_1h_tokens: int | None = None
     request_input_tokens: int | None = None
     multi_request: bool = False
+    # Claude streams fresh input and cache components independently.
+    claude_fresh_input_tokens: int | None = None
 
     # input_tokens includes all cache components; reasoning is a subset of output.
     @property

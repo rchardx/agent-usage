@@ -52,16 +52,21 @@ request is counted for that transition and a coverage note is recorded. Replayed
 fork history before the child session's creation time is excluded. Initial
 cumulative snapshots that lack per-request attribution are marked in coverage.
 The first session metadata record owns a Codex transcript; embedded ancestor
-metadata cannot change a child session's identity. When `session_meta` records a
+metadata cannot change a child session's identity. An invalid creation time
+prevents time-based replay filtering but does not change fork ownership. When `session_meta` records a
 non-`openai` `model_provider`, models are namespaced with that provider. Parser
 version changes automatically invalidate file checkpoints and rebuild the derived
 index.
 
-Claude's repeated content blocks and streaming updates are merged by request
-and message identity using monotonic component counts. Third-party
-Anthropic-compatible gateways that omit cache fields retain the event with
-unknown cache coverage rather than dropping usage. Copied transcripts are
-deduplicated across files. Subagent transcripts are included. Historical events
+Claude's repeated content blocks, streaming updates and copied transcripts are
+merged by request and message identity. The index takes the largest observed
+fresh input, cache read and cache write counts independently, then sums those
+components to get input. Updates can supply missing cache fields across files,
+including explicit zeros. Only updates with positive usage determine the event's
+model, session, project and timestamp. Requests with no tokens are excluded.
+If either cache field is still missing, its coverage and the request size for
+context pricing remain unknown. Records with iterations always have an unknown
+individual request size. Subagent transcripts are included. Historical events
 are not assigned to whichever account happens to be logged in today.
 
 pi and omp share one session schema with per-request assistant usage records;
@@ -85,8 +90,11 @@ across client roots are deduplicated by event identity.
 
 Dates describe logged usage-event times, not server billing periods. Logs with
 missing timestamps, unsupported usage structures, or invalid counts produce
-coverage notes. Deleted logs and requests never persisted by the clients cannot
-be reconstructed; `history_complete` is always false.
+coverage notes. Malformed session or project metadata uses the transcript name
+or an unknown project when needed. Valid counts are retained. Out-of-range
+timestamps are isolated to the affected record. Both kinds of malformed records
+are reported under `invalid_record`. Deleted logs and requests never persisted
+by the clients cannot be reconstructed. `history_complete` is always false.
 
 ## Cost estimates
 
