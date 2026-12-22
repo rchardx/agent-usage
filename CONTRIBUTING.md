@@ -143,9 +143,9 @@ uv run --locked python scripts/check_commit_msg.py /path/to/message.txt
 ```
 
 The PR workflow checks the title and body using the base branch's checker. Changes
-to the checker need unit tests. Record only checks actually run. Maintainers must
-edit dependency-bot PR messages to meet the same contract before merging; there is
-no automatic bypass for bots.
+to the checker need unit tests. Record only checks actually run. Only PRs authored
+by `dependabot[bot]` skip this message check because Dependabot generates the
+title and body. All other CI checks still run.
 
 ## Compatibility and privacy
 
