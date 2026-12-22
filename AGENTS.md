@@ -51,5 +51,5 @@ when packaging changes. Update usage documentation when behavior changes.
 - Test public behavior with independent expectations, including failures and
   unknown values. Use synthetic records and fake credentials, never live accounts.
 - Report only checks actually run on the final state and their limitations.
-  Local Linux checks do not verify hosted macOS or Windows CI. Preserve all required
-  checks, including `pr-message`, for dependency-bot PRs too.
+  Local Linux checks do not verify hosted macOS or Windows CI. Only Dependabot-authored
+  PRs skip `pr-message`. Keep all other CI checks enabled for those PRs.
