@@ -22,13 +22,13 @@ agent-usage = "agent_usage.cli:app"
 [dependency-groups]
 dev = [
     "jsonschema>=4.23,<5",
-    "mypy>=1.15,<3",
+    "mypy>=2.5.0,<3",
     "pre-commit>=4,<5",
     "pytest>=8,<10",
     "pytest-socket>=0.7,<1",
     "rfc3339-validator>=0.1.4,<1",
-    "ruff>=0.17.6,<1",
-    "types-jsonschema>=4,<5",
+    "ruff>=0.17.8,<1",
+    "types-jsonschema>=4.26.0.20261224,<5",
     "twine>=7,<8",
 ]
 
